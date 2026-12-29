@@ -25,7 +25,6 @@ import '../../runtime/local_footprint.dart' show RuntimeMissing;
 import '../../runtime/runtime_bridge.dart' show RuntimePhase;
 import '../../runtime/runtime_state.dart' show localRuntimeProvider;
 import '../../speech/read_aloud.dart';
-import '../speech/voice_call_page.dart';
 import '../../state/agents_state.dart' show subagentParentProvider;
 import '../../state/attachments.dart';
 import '../../state/balance_state.dart';
@@ -384,7 +383,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   void _reportVoice() => _voiceFlag.set(_voice.active);
 
   void _switchDraft(String? sessionId) {
-    final key = sessionId ?? 'new';
+    final key = sessionId ?? newChatDraftKey(ref.read(activeHostProvider));
     if (key == _draftKey) return;
     _dropPreparedPhoneSkill();
     _fullscreenDraft = false;
@@ -416,7 +415,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     _voice = chatVoiceInput(ref, _input, () => mounted);
     _voiceFlag = ref.read(voiceInputActiveProvider.notifier);
     _voice.addListener(_reportVoice);
-    _draftKey = ref.read(currentSessionProvider) ?? 'new';
+    _draftKey = ref.read(currentSessionProvider) ?? newChatDraftKey(ref.read(activeHostProvider));
     _draftStore = ref.read(draftStoreProvider.notifier);
     // Start reading what earlier sessions still owe before the first send.
     ref.read(owedSetupsProvider.notifier);
@@ -445,6 +444,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     // A create, and its failure, belong to their host, and another host may
     // keep the client (an unknown SSH host falls back to this one).
     ref.listenManual(activeHostProvider, (previous, next) {
+      // An active host can change before the per-host conversation has been
+      // restored (or from null to null for a new chat): refresh the composer
+      // key even when the session value itself does not change.
+      if (previous != next) _switchDraft(ref.read(currentSessionProvider));
       if (previous == next || (_creating == null && _localError == null)) return;
       setState(() {
         _creating = null;
@@ -592,6 +595,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
     }
     if (_creating != null) return null;
     final host = ref.read(activeHostProvider);
+    final newKey = newChatDraftKey(host);
     final pendingFolder = ref.read(pendingSessionFolderProvider);
     // What the chips show is what the session gets: a pick the Host no
     // longer offers falls back to the default, a Host default not offered
@@ -637,7 +641,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       }
       // A completed create may outlive its page, client or new-chat draft.
       // Check before any selection, migration, deletion or model side effect.
-      if (!ownsCreation() || _draftKey != 'new' || ref.read(currentSessionProvider) != null) return null;
+      if (!ownsCreation() || _draftKey != newKey || ref.read(currentSessionProvider) != null) return null;
       if (ref.read(pendingSessionFolderProvider) != pendingFolder) return null;
       if (pendingFolder != null) {
         await ref
@@ -669,10 +673,10 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
       ref.read(currentSessionProvider.notifier).select(sessionId);
       if (!ownsCreation() || _draftKey != sessionId || ref.read(currentSessionProvider) != sessionId) return null;
       onCreated?.call(sessionId);
-      ref.read(composerQuoteProvider.notifier).move('new', sessionId);
-      ref.read(generateModeProvider.notifier).move('new', sessionId);
+      ref.read(composerQuoteProvider.notifier).move(newKey, sessionId);
+      ref.read(generateModeProvider.notifier).move(newKey, sessionId);
       if (!ownsCreation() || _draftKey != sessionId) return null;
-      _draftStore.clear('new');
+      _draftStore.clear(newKey);
       if (preset != null || !setup.isEmpty) {
         if (!ownsCreation()) return null;
         // The picks move to the session: the preset came with it, the rest
@@ -1187,12 +1191,7 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
         sessionId: sessionId,
         contextUse: (fraction: usage?.contextFraction, used: usage?.contextTokens, window: usage?.contextWindow),
         generate: ref.read(mediaPluginProvider) != MediaPluginState.absent,
-        call: !isDesktop,
       );
-      if (choice is CallChoice) {
-        if (ownsDraft() && mounted) await _startCall(ownsDraft);
-        return;
-      }
       if (choice is ContextChoice) {
         if (sessionId != null && ownsDraft()) _openUsage(sessionId, ref.read(chatProvider(sessionId)).model);
         return;
@@ -1582,51 +1581,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
   void _openUsage(String sessionId, ModelSelection? model) {
     final turns = ref.read(chatProvider(sessionId)).turns;
     showUsageSheet(context, sessionId: sessionId, model: model, speed: speedFigure(tracesTokensPerSecond(turns)));
-  }
-
-  /// The header's 语音通话 key: a call with the conversation on screen.
-  void _callFromHeader() {
-    Feel.tick();
-    final scope = _draftScope;
-    unawaited(_startCall(() => mounted && identical(_draftScope, scope)));
-  }
-
-  /// 「语音通话」 with this conversation (a new chat gets its conversation
-  /// with the first thing said); [ownsDraft]: still the conversation it was asked from.
-  Future<void> _startCall(bool Function() ownsDraft) async {
-    final host = ref.read(activeHostProvider);
-    // Dictation gives the microphone back first (what it heard so far goes, as on a draft switch).
-    await _voice.cancel();
-    if (!mounted || !ownsDraft() || ref.read(activeHostProvider) != host) return;
-    final sessionId = ref.read(currentSessionProvider);
-    final listed = sessionId == null ? null : ref.read(chatProvider(sessionId)).title;
-    final title = listed != null && listed.trim().isNotEmpty ? chatTitleShown(listed.trim()) : appL10n.commonNewChat;
-    // The call stays with the conversation it began in, whatever is opened meanwhile.
-    var pinned = sessionId;
-    unawaited(
-      openChatCall(
-        context,
-        title: title,
-        session: () async {
-          // Another host now: its conversation of the same id is not this call's.
-          if (!mounted || ref.read(activeHostProvider) != host) return null;
-          final id = pinned;
-          if (id == null) {
-            // Begun on the new-chat screen: another conversation opened since is not this call's.
-            if (ref.read(currentSessionProvider) != null) return null;
-            String? created;
-            final made = await _ensureSession(isCurrent: () => mounted, onCreated: (id) => created = id);
-            // Made but its picks failed to apply: still this call's, the next line retries them.
-            pinned = made ?? created;
-            return made;
-          }
-          // Picks it still owes (a failed apply on the new-chat screen) are settled before it is spoken to.
-          final owed = ref.read(owedSetupsProvider.notifier).of(host, id);
-          if (owed != null && !await _applyOwedSetup(host, id, owed, () => mounted)) return null;
-          return id;
-        },
-      ),
-    );
   }
 
   /// The stop key; what waits in the inbox goes right away (see
@@ -2155,7 +2109,6 @@ class _ChatScreenState extends ConsumerState<ChatScreen> with WidgetsBindingObse
                           Feel.tick();
                           ref.read(currentSessionProvider.notifier).select(null);
                         },
-                  onCall: isChild || isDesktop ? null : _callFromHeader,
                   // The title pill opens the whole session's details (on a
                   // wide window it folds and unfolds the panel beside us).
                   onTitleTap: sessionId == null ? null : () => SessionDetailPage.open(context, sessionId, toggle: true),

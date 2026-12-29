@@ -30,6 +30,7 @@ import 'voice_controller.dart';
 VoiceInputController chatVoiceInput(WidgetRef ref, TextEditingController input, bool Function() mounted) {
   final voice = VoiceInputController(
     input: input,
+    enabled: false,
     bridge: ref.read(voiceBridgeProvider),
     allowRemote: ref.read(voiceSettingsProvider.notifier).allowsRemote,
     mode: () async {
@@ -66,6 +67,7 @@ VoiceInputController chatVoiceInput(WidgetRef ref, TextEditingController input, 
       if (mounted()) ref.read(usageStatsProvider.notifier).count(UsageCount.voice);
     },
   );
+  if (!voice.enabled) return voice;
   // A download or deletion changes capabilities without replacing the host.
   ref.listenManual(voiceModelProvider.select((s) => s.status == VoiceModelStatus.ready), (_, _) {
     if (mounted() && (ref.read(activeConnectionProvider).value?.isLocal ?? false)) {

@@ -1014,6 +1014,7 @@ final pendingSessionFolderProvider = NotifierProvider<PendingSessionFolderContro
 class CurrentSessionController extends Notifier<String?> {
   static const _key = 'last_session_id';
   static const _selectionKey = 'last_session_selection';
+  static const _byHostKey = 'last_session_selection_by_host';
 
   static String _hostKey(HostRef host) => '${host.kind.name}:${host.id}';
 
@@ -1024,6 +1025,17 @@ class CurrentSessionController extends Notifier<String?> {
   /// Something was chosen before the last conversation was read back (新对话
   /// from a share or a launcher shortcut on a cold start): that choice stands.
   bool _touched = false;
+
+  /// Writes are chained so a host switch always lands after the choices made
+  /// before it, including quick back-and-forth switches.
+  Future<void> _pendingWrite = Future<void>.value();
+
+  /// The live per-host positions. [state] is only the position of the active
+  /// host; a switch reads its target from here synchronously. Keeping this in
+  /// memory (instead of waiting for the queued preference write) is what
+  /// makes several quick switches lossless: each one saves the conversation
+  /// it is leaving before moving the view.
+  final Map<String, String?> _byHost = {};
 
   @override
   String? build() {
@@ -1039,21 +1051,34 @@ class CurrentSessionController extends Notifier<String?> {
       if (!owner.mounted || _touched || state != null) return;
       final raw = prefs.getString(_selectionKey);
       final legacy = prefs.getString(_key);
-      if (raw == null && legacy == null) return;
+      final byHost = _readByHost(prefs.getString(_byHostKey));
+      if (raw == null && legacy == null && byHost.isEmpty) return;
 
       await owner.read(activeHostProvider.notifier).ready;
       if (!owner.mounted || _touched || state != null) return;
       final host = owner.read(activeHostProvider);
+      final hostKey = _hostKey(host);
+      _byHost.addAll(byHost);
+      if (byHost.containsKey(hostKey)) {
+        state = byHost[hostKey];
+        return;
+      }
       if (raw != null) {
         final saved = jsonDecode(raw);
-        if (saved is! Map || saved['host'] != _hostKey(host)) return;
+        if (saved is! Map || saved['host'] != hostKey) return;
         final id = saved['sessionId'];
-        if (id is String) state = id;
+        if (id is String) {
+          state = id;
+          _byHost[hostKey] = id;
+        }
       } else {
         // Old IDs have no host binding. Keep their existing compatibility
         // only when startup actually chose the saved host; a skipped remote
         // must not turn its unbound ID into a local conversation.
-        if (HostRef.decode(prefs.getString(ActiveHostController.prefsKey)) == host) state = legacy;
+        if (HostRef.decode(prefs.getString(ActiveHostController.prefsKey)) == host) {
+          state = legacy;
+          if (legacy != null) _byHost[hostKey] = legacy;
+        }
       }
     } catch (_) {
       // No preferences backend (tests) or unreadable store: start with a new chat.
@@ -1067,17 +1092,64 @@ class CurrentSessionController extends Notifier<String?> {
     ref.read(pendingSessionFolderProvider.notifier).select(null);
     state = sessionId;
     if (sessionId != null) unawaited(ref.read(replyVersionsProvider.notifier).select(host, sessionId));
-    unawaited(_persist(host, sessionId));
+    _byHost[_hostKey(host)] = sessionId;
+    _enqueueWrite(_persistSelection);
   }
 
-  Future<void> _persist(HostRef host, String? sessionId) async {
+  /// Moves the visible conversation from [from] to [to] without erasing the
+  /// place each host was left at. The caller has already made [to] active.
+  void switchHost(HostRef from, HostRef to) {
+    _selectionRevision++;
+    _touched = true;
+    final leaving = state;
+    final fromKey = _hostKey(from);
+    final toKey = _hostKey(to);
+    _byHost[fromKey] = leaving;
+    state = _byHost[toKey];
+    _enqueueWrite(_persistSelection);
+  }
+
+  /// Persists the latest in-memory positions, preserving entries this run has
+  /// not touched yet. Runs only from [_pendingWrite], so every later snapshot
+  /// (including a rapid switch) lands after the earlier ones.
+  Future<void> _persistSelection() async {
+    final prefs = await SharedPreferences.getInstance();
+    final stored = _readByHost(prefs.getString(_byHostKey));
+    stored.addAll(_byHost);
+    await prefs.setString(_byHostKey, jsonEncode(stored));
+    // The per-host map owns the choice now, including an explicit new chat.
+    await prefs.remove(_key);
+    await prefs.remove(_selectionKey);
+  }
+
+  void _enqueueWrite(Future<void> Function() write) {
+    _pendingWrite = _pendingWrite.then((_) async {
+      try {
+        await write();
+      } catch (_) {
+        // No preferences backend (tests) or unreadable store: keep the
+        // in-memory conversation position working.
+      }
+    });
+  }
+
+  static Map<String, String?> _readByHost(String? raw) {
+    final result = <String, String?>{};
+    if (raw == null) return result;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      // One value owns both pieces, including an explicit new-chat choice.
-      // Its null ID also wins if removing a leftover legacy key fails.
-      await prefs.setString(_selectionKey, jsonEncode({'host': _hostKey(host), 'sessionId': sessionId}));
-      await prefs.remove(_key);
-    } catch (_) {}
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        for (final entry in decoded.entries) {
+          final value = entry.value;
+          if (entry.key is String && (value == null || value is String)) {
+            result[entry.key as String] = value as String?;
+          }
+        }
+      }
+    } catch (_) {
+      // An unreadable map is treated as empty; the legacy keys still apply.
+    }
+    return result;
   }
 }
 

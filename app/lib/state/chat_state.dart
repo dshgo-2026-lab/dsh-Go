@@ -557,6 +557,8 @@ class ChatController extends Notifier<ChatState> {
   Completer<bool> _syncReady = Completer<bool>();
   Future<bool>? _resyncFuture;
   Object? _resyncOwner;
+  Timer? _autoResyncTimer;
+  int _autoResyncAttempts = 0;
   bool _autoApprove = false;
   Set<String> _autoAnswered = const {};
   HostRef? _approvalHost;
@@ -650,6 +652,9 @@ class ChatController extends Notifier<ChatState> {
     _syncScope = Object();
     _resyncFuture = null;
     _resyncOwner = null;
+    _autoResyncTimer?.cancel();
+    _autoResyncTimer = null;
+    _autoResyncAttempts = 0;
     // Kept a minute after the last screen leaves (a quick switch back reuses
     // it), and as long as a turn, an unechoed prompt or auto-approve still
     // needs the stream.
@@ -680,6 +685,8 @@ class ChatController extends Notifier<ChatState> {
       _flush?.cancel();
       _flush = null;
       _stopTimeout?.cancel();
+      _autoResyncTimer?.cancel();
+      _autoResyncTimer = null;
       _awayTimer?.cancel();
       unawaited(_sub?.cancel());
       unawaited(_states?.cancel());
@@ -868,6 +875,7 @@ class ChatController extends Notifier<ChatState> {
                   if (!_syncReady.isCompleted) _syncReady.complete(false);
                   unawaited(_sub?.cancel());
                   state = state.copyWith(streamLost: true, loading: false);
+                  _scheduleAutoResync();
                 }
                 return false;
               },
@@ -883,6 +891,25 @@ class ChatController extends Notifier<ChatState> {
         }
       }
     })();
+  }
+
+  /// Entering or returning to a conversation should feel like it simply
+  /// continues. A dropped follow stream is therefore repaired in the
+  /// background instead of waiting for the user to tap the retry banner.
+  /// Retries are bounded and back off so a dead Host is never hammered.
+  void _scheduleAutoResync() {
+    if (_autoResyncTimer != null || _autoResyncAttempts >= 5) return;
+    final client = _client;
+    if (client == null) return;
+    final owner = ref;
+    final delayMs = 400 * (1 << _autoResyncAttempts);
+    _autoResyncAttempts++;
+    _autoResyncTimer = Timer(Duration(milliseconds: delayMs), () {
+      _autoResyncTimer = null;
+      if (!owner.mounted || !identical(client, _client)) return;
+      if (!_watchEnded && !state.streamLost) return;
+      unawaited(resync());
+    });
   }
 
   void _retireHostRequests() {
@@ -1006,6 +1033,7 @@ class ChatController extends Notifier<ChatState> {
               _snapshotGeneration = client.mux.generation;
               _followSnapshot = event;
               _synchronized = true;
+              _autoResyncAttempts = 0;
               // One publication: no ready state containing the old inbox.
               _publish(freshSnapshot: true);
               if (!_syncReady.isCompleted) _syncReady.complete(true);
@@ -1029,6 +1057,7 @@ class ChatController extends Notifier<ChatState> {
             appErrorLog.record(AppErrorSource.session, e, stack);
             final message = chatErrorText(e, action: appL10n.stateChatSyncInterrupted);
             state = state.copyWith(error: message, syncError: message, streamLost: true, loading: false);
+            _scheduleAutoResync();
           },
           onDone: () {
             if (!current()) return;
@@ -1036,6 +1065,7 @@ class ChatController extends Notifier<ChatState> {
             _markSyncing();
             if (!_syncReady.isCompleted) _syncReady.complete(false);
             state = state.copyWith(streamLost: true, loading: false);
+            _scheduleAutoResync();
           },
         );
   }

@@ -4,6 +4,7 @@
 // Local changes: rewritten as floating chrome-glass pieces sharing one
 // BackdropGroup, on a measuring row that decides which piece gives way.
 
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -23,6 +24,8 @@ import '../common/progressive_blur.dart';
 import '../common/smooth_size.dart';
 import '../common/status_dot.dart';
 import '../common/text_scramble.dart';
+import '../remote/host_key_dialog.dart' show activateHost;
+import '../remote/host_switcher.dart' show HostHotSwitch, hostHotSwitchDestination, openHostSwitcherSheet;
 import '../shell/adaptive/adaptive_scaffold.dart' show AdaptiveChrome;
 import '../shell/adaptive/detail_panel_keys.dart';
 import '../theme/app_icons.dart';
@@ -66,7 +69,6 @@ class ChatHeader extends ConsumerStatefulWidget {
     this.back,
     this.onTitleTap,
     this.onNewChat,
-    this.onCall,
     this.scrolledUnder,
     this.dshSession = true,
   });
@@ -90,9 +92,6 @@ class ChatHeader extends ConsumerStatefulWidget {
   final HeaderBack? back;
   final VoidCallback? onTitleTap;
   final VoidCallback? onNewChat;
-
-  /// 「语音通话」 with this conversation; the key sits before 新对话's.
-  final VoidCallback? onCall;
 
   /// Whether content has scrolled under the bar, 0..1. Drives the top fade:
   /// at rest the page is one clean surface, the fade only appears once there is
@@ -157,6 +156,7 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
     final baseTitleStyle = theme.textTheme.titleSmall?.copyWith(fontSize: 15, height: 1.3);
     final titleStyle = baseTitleStyle == null ? null : themeStyle.headerTitleTextStyle(baseTitleStyle);
     final statusStyle = theme.textTheme.labelSmall?.copyWith(fontSize: 11, height: 1.25);
+    final hotSwitchTarget = hostHotSwitchDestination(ref);
     final titleFloor = _titleFloor(context, statusStyle);
     // The schedule clock widens the pill by this much over its plain right
     // padding, while the bar can afford it (see [_HeaderRow]).
@@ -258,14 +258,17 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                           ),
                   ),
                   Semantics(
-                    button: widget.onTitleTap != null,
-                    hint: widget.onTitleTap == null ? null : l10n.chatViewChatDetails,
+                    button: hotSwitchTarget != null || widget.onTitleTap != null,
+                    hint: hotSwitchTarget != null ? l10n.remoteSwitchHost : (widget.onTitleTap == null ? null : l10n.chatViewChatDetails),
                     child: GlassSurface(
                       tier: GlassTier.chrome,
                       style: headerButtonStyle,
                       stadium: true,
                       grouped: true,
-                      onTap: widget.onTitleTap,
+                      onTap: hotSwitchTarget != null
+                          ? () => unawaited(activateHost(context, ref, hotSwitchTarget))
+                          : widget.onTitleTap,
+                      onLongPress: hotSwitchTarget != null ? () => openHostSwitcherSheet(context) : null,
                       // At least the 44 of the round key and the model
                       // chip beside it; 16 on the left, and on the right 16
                       // or the schedule clock, concentric with the end.
@@ -292,22 +295,10 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                                   children: [
                                     _ChatHeaderTitle(widget.title, style: titleStyle, parent: widget.dshSession),
                                     _StatusLine(
-                                      status: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          StatusDot(tone: widget.status.tone, size: _dot),
-                                          const SizedBox(width: _dotGap),
-                                          Flexible(
-                                            child: _StatusLabel(
-                                              status: widget.status,
-                                              style: statusStyle?.copyWith(
-                                                color: widget.status.tone == StatusTone.warn
-                                                    ? dsh.warning
-                                                    : dsh.textTertiary,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
+                                      status: HostHotSwitch(
+                                        tone: widget.status.tone,
+                                        statusLabel: widget.status.label,
+                                        style: statusStyle?.copyWith(color: dsh.textTertiary),
                                       ),
                                       detail: switch ((widget.sessionStatus, widget.detail)) {
                                         (final session?, _) => _StatusLabel(
@@ -352,37 +343,14 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                       null => null,
                     },
                   ),
-                  // 语音通话, then 新对话: it mirrors the menu key and is gone on
-                  // the new-chat screen. On a wide window the key that unfolds
+                  // 新对话: it mirrors the menu key and is gone on the
+                  // new-chat screen. On a wide window the key that unfolds
                   // 对话详情 follows them.
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       // 蜂巢, always here once there is one: the way back to everybody from any conversation.
                       HeaderHiveKey(style: headerButtonStyle, gap: HeaderTrailingSlot.gap),
-                      SmoothSize(
-                        duration: AppMotion.of(context, AppMotion.quick),
-                        child: widget.onCall == null
-                            ? const SizedBox.shrink()
-                            : Padding(
-                                padding: const EdgeInsets.only(left: HeaderTrailingSlot.gap),
-                                child: SizedBox.square(
-                                  key: const ValueKey('chat-call'),
-                                  dimension: 44,
-                                  child: GlassSurface(
-                                    tier: GlassTier.chrome,
-                                    style: headerButtonStyle,
-                                    circle: true,
-                                    grouped: true,
-                                    onTap: widget.onCall,
-                                    child: Tooltip(
-                                      message: l10n.speechCallTile,
-                                      child: Center(child: Icon(AppIcons.call, size: 21, color: colors.onSurface)),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                      ),
                       SmoothSize(
                         duration: AppMotion.of(context, AppMotion.quick),
                         child: widget.onNewChat == null
@@ -394,13 +362,32 @@ class _ChatHeaderState extends ConsumerState<ChatHeader> {
                                   dimension: 44,
                                   child: GlassSurface(
                                     tier: GlassTier.chrome,
-                                    style: headerButtonStyle,
+                                    style: (headerButtonStyle ??
+                                            GlassStyle(
+                                              fill: colors.surface.withValues(alpha: 0.86),
+                                              fallbackFill: colors.surface,
+                                              hairline: colors.outlineVariant.withValues(alpha: 0.55),
+                                              rim: Colors.white.withValues(alpha: 0.5),
+                                            ))
+                                        .copyWith(
+                                      fill: colors.primary.withValues(alpha: 0.94),
+                                      fallbackFill: colors.primary,
+                                      hairline: colors.primary.withValues(alpha: 0.65),
+                                      rim: Colors.white.withValues(alpha: 0.42),
+                                      shadows: [
+                                        BoxShadow(
+                                          color: colors.primary.withValues(alpha: 0.30),
+                                          blurRadius: 16,
+                                          offset: const Offset(0, 5),
+                                        ),
+                                      ],
+                                    ),
                                     circle: true,
                                     grouped: true,
                                     onTap: widget.onNewChat,
                                     child: Tooltip(
                                       message: l10n.commonNewChat,
-                                      child: Center(child: Icon(AppIcons.newChat, size: 22, color: colors.onSurface)),
+                                      child: Center(child: Icon(AppIcons.newChat, size: 21, color: colors.onPrimary)),
                                     ),
                                   ),
                                 ),

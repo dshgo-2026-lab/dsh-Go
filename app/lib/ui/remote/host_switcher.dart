@@ -23,6 +23,7 @@ import '../theme/theme.dart';
 import 'agent_backend_section.dart';
 import 'host_key_dialog.dart';
 import 'host_status.dart';
+import 'remote_screen.dart';
 
 /// Drawer-header chip: `● 本机 · 运行中 ⌄` / `● 电脑 · 已连接 ⌄`. Opens the
 /// host sheet.
@@ -66,6 +67,150 @@ class HostChip extends ConsumerWidget {
               Icon(AppIcons.dropdown, size: 16, color: DshColors.of(context).textTertiary),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The destination of a one-tap switch from the active host. Null means there
+/// is only one usable host, so the title pill keeps its ordinary behaviour.
+HostRef? hostHotSwitchDestination(WidgetRef ref) {
+  final host = ref.watch(activeHostProvider);
+  // Watch the inventories so a computer added, removed or signed out of while
+  // the chat stays open updates the one-tap destination immediately.
+  final localAvailable = ref.watch(localRuntimeProvider.select((s) => s.available));
+  final localMissing = ref.watch(localRuntimeProvider.select((s) => s.status.runtimeMissing));
+  final ssh = ref.watch(hostsProvider.select((s) => s.ssh));
+  final computers = ref.watch(computersProvider.select((s) => s.computers));
+  final onThisComputer = ref.watch(thisHostPlaceProvider) != null;
+  final account = ref.watch(relayAccountProvider).value;
+  final recent = ref.watch(recentRemoteHostProvider);
+  final relayHosts = [if (account?.signedIn == true) ...account!.hosts];
+  final remotes = <HostRef>[
+    if (onThisComputer) HostRef.thisComputer,
+    for (final c in computers) HostRef.computer(c.id),
+    for (final h in ssh) HostRef.ssh(h.id),
+    for (final h in relayHosts) HostRef.relay(h.id, name: h.name),
+  ];
+
+  HostRef? canonical(HostRef wanted) {
+    for (final remote in remotes) {
+      if (remote == wanted) return remote;
+    }
+    return null;
+  }
+
+  if (host.isLocal) {
+    return (recent == null ? null : canonical(recent)) ?? remotes.firstOrNull;
+  }
+  if (localAvailable && !localMissing) return HostRef.local;
+  for (final remote in remotes) {
+    if (remote != host) return remote;
+  }
+  return null;
+}
+
+/// Opens the full host chooser. Used by the long press on the whole title pill.
+void openHostSwitcherSheet(BuildContext context) {
+  unawaited(
+    showHostSheet(
+      context,
+      onManage: () =>
+          unawaited(Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const RemoteScreen()))),
+    ),
+  );
+}
+
+/// Keeps the computer connection warm. A non-autoDispose provider watches the
+/// autoDispose remote connection, so it survives leaving that host. Only the
+/// active computer, or the most recent one while on the phone, is pinned.
+final residentRemoteConnectionTenderProvider = Provider<void>((ref) {
+  final active = ref.watch(activeHostProvider);
+  final recent = ref.watch(recentRemoteHostProvider);
+  final computer = !active.isLocal ? active : recent;
+  if (computer != null && !computer.isLocal) {
+    ref.watch(remoteConnectionProvider(computer));
+  }
+});
+
+/// The host line under the chat title. The surrounding title pill owns the
+/// tap and long-press gestures, so the whole oval is one switch target rather
+/// than only the small status row / swap icon. It keeps the ordinary host
+/// label and status visible, so switching never hides which machine the
+/// conversation runs on.
+class HostHotSwitch extends ConsumerWidget {
+  const HostHotSwitch({super.key, required this.tone, required this.statusLabel, this.style});
+
+  final StatusTone tone;
+  final String statusLabel;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final l10n = context.l10n;
+    final scheme = Theme.of(context).colorScheme;
+    final colors = DshColors.of(context);
+    final host = ref.watch(activeHostProvider);
+    final name = ref.watch(hostNameProvider(host)) ?? (host.isLocal ? l10n.commonThisPhone : l10n.commonRemoteHost);
+    final view = watchHostStatus(ref, host);
+    final destination = hostHotSwitchDestination(ref);
+
+    // Keep the connection status the header has always shown, also while it
+    // is healthy: the host name is added in front of it, never instead of it.
+    final color = switch (tone) {
+      StatusTone.ok || StatusTone.idle => scheme.onSurfaceVariant,
+      StatusTone.busy => scheme.primary,
+      StatusTone.warn => colors.warning,
+      StatusTone.error => colors.danger,
+    };
+    // A single-host setup has nothing to switch to. Leave the header exactly
+    // as it was then: no added host name, icon, arrow or hit target.
+    if (destination == null) {
+      return Semantics(
+        container: true,
+        liveRegion: true,
+        label: statusLabel,
+        excludeSemantics: true,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AnimatedStatusDot(tone: tone, size: 6),
+            const SizedBox(width: 5),
+            Flexible(
+              child: Text(
+                statusLabel,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style?.copyWith(color: color),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    return Semantics(
+      container: true,
+      label: l10n.remoteHostSwitcherSemantics(name, view.label),
+      child: ExcludeSemantics(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+              AnimatedStatusDot(tone: tone, size: 6),
+              const SizedBox(width: 5),
+              Icon(hostKindIcon(host.kind), size: 13, color: color),
+              const SizedBox(width: 4),
+              Flexible(
+                child: Text(
+                  statusLabel.isEmpty ? name : '$name · $statusLabel',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: style?.copyWith(color: color, fontWeight: FontWeight.w500),
+                ),
+              ),
+              const SizedBox(width: 4),
+              Icon(AppIcons.swap, size: 14, color: scheme.primary),
+          ],
         ),
       ),
     );

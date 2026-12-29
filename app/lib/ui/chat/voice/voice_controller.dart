@@ -90,11 +90,12 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
     this.onRecognized,
     this.requiredProviderId,
     bool observeLifecycle = true,
+    this.enabled = true,
   }) : _mode = mode ?? _automatic,
        _inputOwner = inputOwner ?? client,
        _modelReady = modelReady ?? _noModel,
        _harmony = harmony ?? _noModel,
-       _observing = observeLifecycle {
+       _observing = observeLifecycle && enabled {
     if (_observing) {
       final binding = WidgetsBinding.instance;
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.iOS) {
@@ -102,7 +103,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
       }
       binding.addObserver(this);
     }
-    unawaited(refresh());
+    if (enabled) unawaited(refresh());
   }
 
   String get _noRecognizer {
@@ -116,6 +117,10 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Optional strict offline provider for the pet foreground fallback.
   final String? requiredProviderId;
+  /// Whether this controller may offer or start dictation at all. Pages that
+  /// use the system's own keyboard dictation turn this off so the DSH mic and
+  /// its hold gestures are not installed.
+  final bool enabled;
   final TextEditingController input;
   final VoiceBridge bridge;
   final DshClient? Function() client;
@@ -201,7 +206,8 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   VoiceEngine? get engine => _engine;
   bool get engineReady => _caps.recorder && (_catalog?.current(client()) ?? false);
   bool get available =>
-      _caps.recognizer || engineReady || (_caps.recorder && _cloud != null && (_cloudLikely?.call() ?? false));
+      enabled &&
+      (_caps.recognizer || engineReady || (_caps.recorder && _cloud != null && (_cloudLikely?.call() ?? false)));
 
   bool _current(int operation) => !_disposed && active && operation == _operation;
   // Phone recognition belongs to the draft, not its Host transport. Starting
@@ -211,14 +217,14 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
       : identical(_runClient, client()) && identical(_runGeneration, _runClient?.mux.generation);
 
   Future<void> refresh() {
-    if (_disposed) return Future.value();
+    if (_disposed || !enabled) return Future.value();
     return _refreshing ??= _refresh().whenComplete(() => _refreshing = null);
   }
 
   /// A model change must not be absorbed by a probe of its previous state.
   /// Wait for that probe, without replaying the event onto a replacement host.
   Future<void> refreshAfterModelChange() async {
-    if (_disposed) return;
+    if (_disposed || !enabled) return;
     final c = client();
     final generation = c?.mux.generation;
     await _refreshing;
@@ -276,7 +282,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void ensureFresh() {
-    if (_disposed) return;
+    if (_disposed || !enabled) return;
     if (active && !_hostCurrent) {
       // Composer calls this while building. Restoring the draft notifies its
       // persistence listener, so defer it until after this synchronous build.
@@ -292,6 +298,7 @@ class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> start({bool hold = false}) async {
+    if (!enabled) return;
     if (_cancelling case final pending?) {
       // A queued hold could start after the finger has already lifted.
       if (hold) return;

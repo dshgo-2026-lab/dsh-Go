@@ -486,6 +486,51 @@ class ChatEmptyState extends StatelessWidget {
     TextStyle glyphStyle(double size, Color color) =>
         theme.textTheme.displaySmall!.copyWith(fontSize: size * scale, height: 1.1, color: color);
     return switch (emptySpec.heroStyle) {
+      // Stock mobile keeps the whale, but gives it a jewel-like home: a
+      // luminous blue-violet medallion that reads as the app's mark rather
+      // than a barely visible watermark. Packs retain their own hero colour.
+      ThemeHeroStyle.whale when themeStyle.pack == null => Container(
+        width: (compact ? 60 : 78) * scale,
+        height: (compact ? 60 : 78) * scale,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF3B82F6), Color(0xFF7C6CF2)],
+          ),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.55), width: 1.2),
+          boxShadow: [
+            BoxShadow(
+              color: const Color(0xFF6468E8).withValues(alpha: 0.30),
+              blurRadius: 26,
+              offset: const Offset(0, 10),
+            ),
+          ],
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Positioned(
+              top: (compact ? 8 : 10) * scale,
+              right: (compact ? 11 : 14) * scale,
+              child: Container(
+                width: (compact ? 11 : 15) * scale,
+                height: (compact ? 11 : 15) * scale,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Colors.white.withValues(alpha: 0.20),
+                ),
+              ),
+            ),
+            WhaleTail(
+              still: true,
+              height: (compact ? 30 : 40) * scale,
+              color: Colors.white,
+            ),
+          ],
+        ),
+      ),
       ThemeHeroStyle.whale => WhaleTail(
         still: true,
         height: (compact ? 30 : 40) * scale,

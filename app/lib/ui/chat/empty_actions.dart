@@ -322,8 +322,12 @@ class SuggestionCard extends StatelessWidget {
       BorderRadius.all(Radius.circular(themeStyle.shapes.cardRadius ?? themeStyle.scaleRadius(step))),
       BorderSide(color: color, width: width),
     );
-    final ShapeBorder shape = themeStyle.pack == null
-        ? AppShape.outlined(quietCardRim(theme), radius: AppShape.lg, width: 0.5)
+    // The stock mobile palette: four porcelain tiles, each washed with its own
+    // accent instead of four identical grey slabs. Packs keep their own style.
+    final plain = themeStyle.pack == null;
+    final dark = theme.brightness == Brightness.dark;
+    final ShapeBorder shape = plain
+        ? AppShape.outlined(tint.withValues(alpha: dark ? 0.32 : 0.24), radius: AppShape.xl, width: 1.0)
         : switch (cardVariant) {
             ThemeSuggestionCardStyle.glass => themed(quietCardRim(theme), AppShape.lg, 0.5),
             ThemeSuggestionCardStyle.paper => themed(
@@ -338,19 +342,25 @@ class SuggestionCard extends StatelessWidget {
             ),
             ThemeSuggestionCardStyle.minimal => themed(Colors.transparent, AppShape.sm, 0),
           };
-    final cardFill = switch (cardVariant) {
+    final cardFill = plain
+        ? Color.alphaBlend(tint.withValues(alpha: dark ? 0.15 : 0.075), scheme.surface)
+        : switch (cardVariant) {
       ThemeSuggestionCardStyle.glass => quietChipFill(theme),
       ThemeSuggestionCardStyle.paper => scheme.surfaceContainerLow,
       ThemeSuggestionCardStyle.outlined => Colors.transparent,
       ThemeSuggestionCardStyle.minimal => Colors.transparent,
     };
     // Line and bare cards carry one accent: four hues read as noise without a fill to sit on.
-    final badgeFill = switch (cardVariant) {
+    final badgeFill = plain
+        ? Color.alphaBlend(tint.withValues(alpha: dark ? 0.26 : 0.18), Colors.white.withValues(alpha: dark ? 0.06 : 0.78))
+        : switch (cardVariant) {
       ThemeSuggestionCardStyle.paper || ThemeSuggestionCardStyle.outlined => Colors.transparent,
       ThemeSuggestionCardStyle.minimal => scheme.primary.withValues(alpha: 0.14),
       ThemeSuggestionCardStyle.glass => tint.withValues(alpha: 0.14),
     };
-    final iconColor = switch (cardVariant) {
+    final iconColor = plain
+        ? Color.lerp(tint, dark ? Colors.white : Colors.black, dark ? 0.22 : 0.24)!
+        : switch (cardVariant) {
       ThemeSuggestionCardStyle.glass => tint,
       _ => scheme.primary,
     };
@@ -411,7 +421,10 @@ class SuggestionCard extends StatelessWidget {
                           suggestion.label,
                           maxLines: showDetail && detail != null ? 1 : 2,
                           overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleSmall?.copyWith(color: theme.colorScheme.onSurface),
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            color: theme.colorScheme.onSurface,
+                            fontWeight: plain ? FontWeight.w600 : null,
+                          ),
                         ),
                         if (showDetail && detail != null) ...[
                           const SizedBox(height: 1),
@@ -425,6 +438,18 @@ class SuggestionCard extends StatelessWidget {
                       ],
                     ),
                   ),
+                  if (plain) ...[
+                    const SizedBox(width: 8),
+                    Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        color: tint.withValues(alpha: dark ? 0.16 : 0.10),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(AppIcons.forward, size: 16, color: iconColor),
+                    ),
+                  ],
                 ],
               ),
             ),

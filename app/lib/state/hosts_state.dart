@@ -360,8 +360,14 @@ final defaultHostProvider = Provider<HostRef>((ref) => HostRef.local);
 /// Which host the chat, session list and new chats use. Persisted.
 class ActiveHostController extends Notifier<HostRef> {
   static const prefsKey = 'active_host';
+  static const recentRemoteKey = 'recent_remote_host';
   bool _touched = false;
   late Future<void> _loaded;
+  HostRef? _recentRemote;
+
+  /// The last computer used, so one tap can go back and forth between the
+  /// phone and that computer while long press still lists every host.
+  HostRef? get recentRemote => _recentRemote;
 
   @override
   HostRef build() {
@@ -380,27 +386,49 @@ class ActiveHostController extends Notifier<HostRef> {
     final owner = ref;
     try {
       final prefs = await SharedPreferences.getInstance();
-      final restored = HostRef.decode(prefs.getString(prefsKey), ref.read(defaultHostProvider));
+      final fallback = ref.read(defaultHostProvider);
+      final restored = HostRef.decode(prefs.getString(prefsKey), fallback);
+      final recent = HostRef.decode(prefs.getString(recentRemoteKey), fallback);
+      if (!recent.isLocal) {
+        _recentRemote = recent;
+        ref.read(recentRemoteHostProvider.notifier).remember(recent);
+      }
       final autoConnect = prefs.getBool(RemoteAutoConnectController.prefsKey) ?? true;
-      if (!_touched && owner.mounted && autoConnect) state = restored;
+      if (!_touched && owner.mounted && autoConnect) {
+        state = restored;
+        if (!restored.isLocal) _rememberRemote(restored, prefs);
+      }
     } catch (_) {
       // No preferences backend (tests): stay on 本机.
     }
   }
 
-  /// Switches hosts. The open conversation belongs to the old host, so the
-  /// chat goes back to "新对话".
+  /// Switches hosts. Each host keeps its own open conversation and new-chat
+  /// draft, so switching is a change of view rather than a reset.
   void select(HostRef host) {
     _touched = true;
     if (host == state && host.name == state.name) return;
     final changed = host != state;
+    final previous = state;
     state = host;
-    if (changed) ref.read(currentSessionProvider.notifier).select(null);
+    if (!host.isLocal) _rememberRemote(host);
+    if (changed) ref.read(currentSessionProvider.notifier).switchHost(previous, host);
     unawaited(
       SharedPreferences.getInstance()
           .then((prefs) => prefs.setString(prefsKey, host.encode()))
           .catchError((_) => false),
     );
+  }
+
+  void _rememberRemote(HostRef host, [SharedPreferences? prefs]) {
+    if (host.isLocal) return;
+    _recentRemote = host;
+    ref.read(recentRemoteHostProvider.notifier).remember(host);
+    final raw = host.encode();
+    final write = prefs != null
+        ? prefs.setString(recentRemoteKey, raw)
+        : SharedPreferences.getInstance().then((prefs) => prefs.setString(recentRemoteKey, raw));
+    unawaited(write.catchError((_) => false));
   }
 
   /// Hosts matching [gone] no longer exist (a deleted SSH host, a signed-out
@@ -420,6 +448,19 @@ class ActiveHostController extends Notifier<HostRef> {
 }
 
 final activeHostProvider = NotifierProvider<ActiveHostController, HostRef>(ActiveHostController.new);
+
+/// The last computer used, exposed as state so background connection
+/// prewarming can follow it even while the phone is the active host.
+class RecentRemoteHostController extends Notifier<HostRef?> {
+  @override
+  HostRef? build() => null;
+
+  void remember(HostRef host) => state = host;
+}
+
+final recentRemoteHostProvider = NotifierProvider<RecentRemoteHostController, HostRef?>(
+  RecentRemoteHostController.new,
+);
 
 // ── DSH Remote (relay) account ───────────────────────────────────────────────
 

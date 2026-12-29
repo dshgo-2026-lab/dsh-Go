@@ -7,6 +7,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../clipboard/binary_text.dart';
 import 'attachments.dart';
+import 'hosts_state.dart';
+
+/// The new-chat composer belongs to a host, just like an open conversation.
+String newChatDraftKey(HostRef host) => 'new:${host.kind.name}:${host.id}';
 
 /// What is in the composer of one conversation and not sent yet.
 class ChatDraft {
@@ -20,7 +24,7 @@ class ChatDraft {
 class DraftState {
   const DraftState({this.drafts = const {}, this.loaded = false});
 
-  /// By session id; `new` is the new-chat screen.
+  /// By session id; [newChatDraftKey] is the new-chat screen of each host.
   final Map<String, ChatDraft> drafts;
 
   /// The saved texts are in (they arrive a moment after launch).
@@ -49,6 +53,7 @@ class DraftStore extends Notifier<DraftState> {
   Future<void> _restore() async {
     final restored = <String, ChatDraft>{};
     var readable = false;
+    var migratedNewChat = false;
     try {
       final prefs = await SharedPreferences.getInstance();
       readable = true;
@@ -69,6 +74,17 @@ class DraftStore extends Notifier<DraftState> {
     } catch (_) {
       // No preferences backend (tests) or an unreadable value: start empty.
     }
+    if (readable && restored.containsKey('new')) {
+      try {
+        // Before per-host drafts, the unsent new chat belonged to whichever
+        // host was active. Keep it there instead of showing it everywhere.
+        await ref.read(activeHostProvider.notifier).ready;
+        if (!ref.mounted) return;
+        final legacy = restored.remove('new');
+        if (legacy != null) restored.putIfAbsent(newChatDraftKey(ref.read(activeHostProvider)), () => legacy);
+        migratedNewChat = true;
+      } catch (_) {}
+    }
     if (!ref.mounted) return;
     if (readable) {
       _editedBeforeRestore?.forEach(restored.remove);
@@ -81,6 +97,7 @@ class DraftStore extends Notifier<DraftState> {
       drafts: _latest({...restored, ...state.drafts}..removeWhere((key, _) => _forgotten.contains(key))),
       loaded: true,
     );
+    if (migratedNewChat) unawaited(flush());
   }
 
   Map<String, ChatDraft> _latest(Map<String, ChatDraft> drafts) {

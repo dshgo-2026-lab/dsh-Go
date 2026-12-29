@@ -44,6 +44,7 @@ import '../../state/sessions_state.dart';
 import '../common/discard_guard.dart';
 import '../companion/companion_page.dart';
 import '../companion/companion_tasks_page.dart';
+import '../remote/host_switcher.dart' show residentRemoteConnectionTenderProvider;
 import '../tavern/tavern_deepseek_import.dart';
 import '../tavern/tavern_intake.dart';
 
@@ -141,7 +142,10 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
   int get _heldDraftBytes {
     // iOS shares always merge into the new-chat draft, even when another
     // conversation is selected. Its attachments own the pre-read budget.
-    final key = ref.read(operatingSystemProvider) == 'ios' ? 'new' : ref.read(currentSessionProvider) ?? 'new';
+    final newChatKey = newChatDraftKey(ref.read(activeHostProvider));
+    final key = ref.read(operatingSystemProvider) == 'ios'
+        ? newChatKey
+        : ref.read(currentSessionProvider) ?? newChatKey;
     final draft = ref.read(draftStoreProvider).drafts[key];
     return totalAttachmentBytes(draft?.attachments ?? const []);
   }
@@ -152,9 +156,12 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         ? ref.read(currentSessionProvider.notifier).selectionRevision
         : null;
     if (selection != null) _lastDraftEntry = generation;
-    bool current() => mounted && generation >= _lastDraftEntry &&
+    bool current() =>
+        mounted &&
+        generation >= _lastDraftEntry &&
         (selection == null ||
-            (generation == _entryGeneration && ref.read(currentSessionProvider.notifier).selectionRevision == selection));
+            (generation == _entryGeneration &&
+                ref.read(currentSessionProvider.notifier).selectionRevision == selection));
     if (entry is OpenChatEntry) {
       // A cold start may still be reading her saved sessions.
       await ref.read(companionSessionsProvider.notifier).ready;
@@ -168,7 +175,7 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
         if (voice) await _untilResumed();
         if (mounted) await _compose(ComposeRequest(text: text, voice: voice));
       case ScreenshotEntry(:final path):
-        final draft = ref.read(draftStoreProvider).drafts['new'];
+        final draft = ref.read(draftStoreProvider).drafts[newChatDraftKey(ref.read(activeHostProvider))];
         // Reuse share intake's validation and cache cleanup; unlike an opened
         // file, this copy belongs only to this pending attachment.
         final request = await ComposeRequest.fromShare(
@@ -201,7 +208,8 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
           selection = session.selectionRevision;
           await WidgetsBinding.instance.endOfFrame;
           if (!mounted) return;
-          if (!current() || ModalRoute.isCurrentOf(context) == false || ref.read(activeHostProvider) != previousHost) return;
+          if (!current() || ModalRoute.isCurrentOf(context) == false || ref.read(activeHostProvider) != previousHost)
+            return;
         }
         ref.read(activeHostProvider.notifier).select(host);
         ref.read(currentSessionProvider.notifier).select(sessionId);
@@ -275,5 +283,11 @@ class _SystemEntryHostState extends ConsumerState<SystemEntryHost> {
   }
 
   @override
-  Widget build(BuildContext context) => const SizedBox.shrink();
+  Widget build(BuildContext context) {
+    // Keep the last computer connected while this phone is active. The
+    // connection lives above the chat page, so switching back does not have
+    // to dial and handshake again.
+    ref.watch(residentRemoteConnectionTenderProvider);
+    return const SizedBox.shrink();
+  }
 }
