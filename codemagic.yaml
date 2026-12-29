@@ -1,0 +1,100 @@
+# Codemagic fallback for the upstream OHOS compile workflow.
+# Builds only the Dart AOT bundle on an Apple-silicon macOS machine.
+# The resulting ELF, assets and checksums are attached as a zip artifact.
+workflows:
+  ohos-aot-macos-arm64:
+    name: DSH Go OHOS arm64 AOT
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      vars:
+        FLUTTER_OHOS_TAG: "3.47.9-ohos-1.0.0"
+        FLUTTER_OHOS_COMMIT: "e5f752df3e25ec897da3c98a74bcced7c21b0bd3"
+    scripts:
+      - name: Check out and prepare pinned oh-flutter
+        script: |
+          set -euo pipefail
+          SDK="$HOME/flutter-ohos"
+          if ! git -C "$SDK" rev-parse --verify HEAD >/dev/null 2>&1; then
+            rm -rf "$SDK"
+            for attempt in 1 2 3 4 5; do
+              if git clone --depth 1 --branch "$FLUTTER_OHOS_TAG" \
+                https://atomgit.com/oh-flutter/flutter_flutter.git "$SDK"; then
+                break
+              fi
+              rm -rf "$SDK"
+              if [ "$attempt" = 5 ]; then
+                echo "Unable to clone oh-flutter after five attempts" >&2
+                exit 1
+              fi
+              sleep 60
+            done
+          fi
+          test "$(git -C "$SDK" rev-parse HEAD)" = "$FLUTTER_OHOS_COMMIT"
+          export PATH="$SDK/bin:$PATH"
+          python3 tooling/ohos/patch_framework.py "$SDK"
+          flutter --version
+          for attempt in 1 2 3 4 5; do
+            if flutter precache --ohos; then
+              break
+            fi
+            if [ "$attempt" = 5 ]; then
+              echo "Unable to precache the OHOS engine after five attempts" >&2
+              exit 1
+            fi
+            sleep 60
+          done
+
+      - name: Resolve OHOS dependencies
+        working_directory: app
+        script: |
+          set -euo pipefail
+          SDK="$HOME/flutter-ohos"
+          export PATH="$SDK/bin:$PATH"
+          get() {
+            for attempt in 1 2 3 4 5; do
+              if dart pub get; then
+                return 0
+              fi
+              if [ "$attempt" = 5 ]; then
+                return 1
+              fi
+              sleep 30
+            done
+          }
+          cp ohos/pubspec_overrides.ohos.yaml pubspec_overrides.yaml
+          get
+          python3 ../tooling/ohos/vendor_platform_switches.py
+          get
+
+      - name: Compile release AOT for ohos-arm64
+        working_directory: app
+        script: |
+          set -euo pipefail
+          SDK="$HOME/flutter-ohos"
+          export PATH="$SDK/bin:$PATH"
+          flutter assemble \
+            -dTargetPlatform=ohos-arm64 \
+            -dBuildMode=release \
+            -dTargetFile=lib/main.dart \
+            -dTreeShakeIcons=false \
+            -dDartDefines=RU5BQkxFX0ZMRVhfT1ZFUkZMT1c9ZmFsc2U= \
+            --output=build/ohos-aot \
+            ohos_aot_bundle_release_ohos-arm64
+
+      - name: Validate AOT and package artifacts
+        working_directory: app
+        script: |
+          set -euo pipefail
+          find build/ohos-aot -maxdepth 2 | head -30
+          lib="$(find build/ohos-aot .dart_tool/flutter_build \( -name app.so -o -name libapp.so \) | head -1)"
+          test -n "$lib"
+          file "$lib"
+          file "$lib" | grep -Eq 'aarch64|arm64'
+          wc -c "$lib"
+          mkdir -p "$CM_BUILD_DIR/artifacts"
+          ditto -c -k --keepParent build/ohos-aot "$CM_BUILD_DIR/artifacts/dsh-go-ohos-aot.zip"
+          shasum -a 256 "$lib" "$CM_BUILD_DIR/artifacts/dsh-go-ohos-aot.zip" | tee "$CM_BUILD_DIR/artifacts/SHA256SUMS.txt"
+    artifacts:
+      - artifacts/dsh-go-ohos-aot.zip
+      - artifacts/SHA256SUMS.txt
