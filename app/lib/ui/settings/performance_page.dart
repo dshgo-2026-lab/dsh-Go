@@ -1,10 +1,13 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../l10n/l10n.dart';
 import '../../performance/performance_state.dart';
+import '../../runtime/runtime_bridge.dart';
+import '../../runtime/runtime_state.dart';
 import '../../state/android_features.dart';
 import '../common/expand_reveal.dart';
 import '../common/row_marks.dart';
@@ -46,6 +49,67 @@ class _PerformancePageState extends ConsumerState<PerformancePage> {
   static const _detailSpotIds = {'progressive-blur', 'text-shimmer', 'text-scramble', 'dynamic-toolbar'};
 
   bool _detailsOpen = false;
+  KeepAwakeState? _keepAwake;
+  bool _keepAwakeLoading = true;
+  bool _keepAwakeSaving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (ref.read(operatingSystemProvider) == 'ohos') unawaited(_loadKeepAwake());
+  }
+
+  Future<void> _loadKeepAwake() async {
+    KeepAwakeState? state;
+    try {
+      state = await ref.read(runtimeBridgeProvider).keepAwake();
+    } catch (_) {
+      state = null;
+    }
+    if (!mounted) return;
+    setState(() {
+      _keepAwake = state;
+      _keepAwakeLoading = false;
+    });
+  }
+
+  Future<void> _setKeepAwake(bool value) async {
+    final bridge = ref.read(runtimeBridgeProvider);
+    setState(() => _keepAwakeSaving = true);
+    KeepAwakeState? next;
+    String? errorCode;
+    try {
+      next = await bridge.setKeepAwake(value);
+    } on PlatformException catch (error) {
+      errorCode = error.code;
+    } catch (_) {
+      errorCode = 'ohos_keep_awake_write_failed';
+    }
+    if (!mounted) return;
+    if (next != null) {
+      setState(() {
+        _keepAwake = next;
+        _keepAwakeSaving = false;
+      });
+      return;
+    }
+    // Keep the previous value on failure; a forced-off refusal also reloads so the
+    // switch reflects the environment and exposes no further change.
+    final forced = errorCode == 'ohos_keep_awake_env_disabled';
+    setState(() => _keepAwakeSaving = false);
+    if (forced) {
+      KeepAwakeState? refreshed;
+      try {
+        refreshed = await bridge.keepAwake();
+      } catch (_) {
+        refreshed = null;
+      }
+      if (!mounted) return;
+      if (refreshed != null) setState(() => _keepAwake = refreshed);
+    }
+    final message = forced ? context.l10n.performanceKeepAwakeForced : context.l10n.performanceKeepAwakeFailed;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(message)));
+  }
 
   @override
   void didChangeDependencies() {
@@ -64,6 +128,7 @@ class _PerformancePageState extends ConsumerState<PerformancePage> {
     final thermal = ref.watch(performanceProvider.select((s) => s.thermalLightweight));
     final notifier = ref.read(performancePrefsProvider.notifier);
     final ohos = ref.watch(operatingSystemProvider) == 'ohos';
+    final keepAwake = _keepAwake;
     final detailCount = [
       defaults.progressiveBlur,
       defaults.textShimmer,
@@ -124,6 +189,21 @@ class _PerformancePageState extends ConsumerState<PerformancePage> {
                 subtitle: l10n.performanceFrameCacheHint,
                 value: prefs.frameCache,
                 onChanged: (value) => unawaited(notifier.setFrameCache(value)),
+              ),
+              SettingsSwitchTile(
+                key: const ValueKey('performance-keep-awake'),
+                title: l10n.performanceKeepAwake,
+                subtitle: _keepAwakeLoading
+                    ? l10n.performanceKeepAwakeHint
+                    : keepAwake == null
+                    ? l10n.performanceKeepAwakeUnavailable
+                    : keepAwake.forcedOff
+                    ? l10n.performanceKeepAwakeForced
+                    : l10n.performanceKeepAwakeHint,
+                value: keepAwake?.enabled ?? false,
+                onChanged: keepAwake == null || !keepAwake.available || _keepAwakeSaving
+                    ? null
+                    : (value) => unawaited(_setKeepAwake(value)),
               ),
             ],
           ),

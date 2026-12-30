@@ -600,6 +600,41 @@ class ManagedSkillInstallResponse {
   final String? reason;
 }
 
+/// Phone keep-awake preference shared with the Node runtime (`dsh-phone-keep-awake.json`).
+class KeepAwakeState {
+  const KeepAwakeState({
+    required this.enabled,
+    required this.available,
+    required this.forcedOff,
+    required this.timeoutMs,
+  });
+
+  static const int defaultTimeoutMs = 1728000000;
+
+  /// Effective state: false when forced off by `DSH_GO_KEEP_AWAKE=0`.
+  final bool enabled;
+
+  /// False when the environment variable disables keep-awake; the switch cannot enable it.
+  final bool available;
+  final bool forcedOff;
+  final int timeoutMs;
+
+  static KeepAwakeState? fromMap(Map<Object?, Object?>? map) {
+    if (map == null) return null;
+    final enabled = map['enabled'];
+    final available = map['available'];
+    final forcedOff = map['forcedOff'];
+    final timeoutMs = map['timeoutMs'];
+    if (enabled is! bool || available is! bool || forcedOff is! bool) return null;
+    return KeepAwakeState(
+      enabled: enabled,
+      available: available,
+      forcedOff: forcedOff,
+      timeoutMs: timeoutMs is int && timeoutMs > 0 ? timeoutMs : defaultTimeoutMs,
+    );
+  }
+}
+
 /// Dart side of the `dsh/runtime` platform channels implemented in Kotlin.
 class RuntimeBridge {
   RuntimeBridge({MethodChannel? methods, EventChannel? events})
@@ -792,6 +827,29 @@ class RuntimeBridge {
       'taskEnabled': ?taskEnabled,
     }),
   );
+
+  /// Reads the phone keep-awake preference; null when the host does not expose it.
+  Future<KeepAwakeState?> keepAwake() async {
+    try {
+      return KeepAwakeState.fromMap(await _methods.invokeMapMethod<Object?, Object?>('getKeepAwake'));
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  /// Saves the preference (the Node runtime applies it); throws [PlatformException]
+  /// when forced off by the environment or when the file cannot be written.
+  Future<KeepAwakeState?> setKeepAwake(bool enabled) async {
+    try {
+      return KeepAwakeState.fromMap(
+        await _methods.invokeMapMethod<Object?, Object?>('setKeepAwake', {'enabled': enabled}),
+      );
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   /// Opens the relevant system settings, without assuming permission was granted.
   Future<bool> openBackgroundProtectionSettings() async {

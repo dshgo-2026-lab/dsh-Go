@@ -33,5 +33,10 @@
   "performanceRefreshHintOhos": "自动：动画和滚动时用最高刷新率，停下交回系统；最高：一直最高，更耗电也更热；系统：不额外要求。",
   "performanceFrameCache": "帧缓存",
   "performanceFrameCacheHint": "更顺滑，触摸响应略慢一点",
-  "searchKwRefreshRate": "刷新率 高刷 120Hz 90Hz 流畅"
+  "searchKwRefreshRate": "刷新率 高刷 120Hz 90Hz 流畅",
+  "performanceKeepAwake": "自动保持亮屏",
+  "performanceKeepAwakeHint": "引擎运行时自动让屏幕常亮，减少任务中断；关闭后不改变系统设置。",
+  "performanceKeepAwakeForced": "已由环境变量 DSH_GO_KEEP_AWAKE=0 强制禁用，无法在此开启。",
+  "performanceKeepAwakeFailed": "保存失败，请重试。",
+  "performanceKeepAwakeUnavailable": "当前版本不支持此开关。"
 }

@@ -33408,6 +33408,36 @@ abstract class L10n {
   /// **'刷新率 高刷 120Hz 90Hz 流畅'**
   String get searchKwRefreshRate;
 
+  /// No description provided for @performanceKeepAwake.
+  ///
+  /// In zh, this message translates to:
+  /// **'自动保持亮屏'**
+  String get performanceKeepAwake;
+
+  /// No description provided for @performanceKeepAwakeHint.
+  ///
+  /// In zh, this message translates to:
+  /// **'引擎运行时自动让屏幕常亮，减少任务中断；关闭后不改变系统设置。'**
+  String get performanceKeepAwakeHint;
+
+  /// No description provided for @performanceKeepAwakeForced.
+  ///
+  /// In zh, this message translates to:
+  /// **'已由环境变量 DSH_GO_KEEP_AWAKE=0 强制禁用，无法在此开启。'**
+  String get performanceKeepAwakeForced;
+
+  /// No description provided for @performanceKeepAwakeFailed.
+  ///
+  /// In zh, this message translates to:
+  /// **'保存失败，请重试。'**
+  String get performanceKeepAwakeFailed;
+
+  /// No description provided for @performanceKeepAwakeUnavailable.
+  ///
+  /// In zh, this message translates to:
+  /// **'当前版本不支持此开关。'**
+  String get performanceKeepAwakeUnavailable;
+
   /// No description provided for @petActionSending.
   ///
   /// In zh, this message translates to:

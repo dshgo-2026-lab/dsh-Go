@@ -18,14 +18,26 @@ ReadListKey? readListKey(ReadListIdentity? identity, ReadListKind kind, [String 
 /// Attached weakly to authoritative responses. The cache never owns the raw
 /// response, client, credentials or a write revision through these stamps.
 class ReadListOrigin {
-  const ReadListOrigin(this.identity, this.client, this.at, this.revision, {this.confirmed = true, int? readRevision})
-    : readRevision = readRevision ?? revision;
+  const ReadListOrigin(
+    this.identity,
+    this.client,
+    this.at,
+    this.revision, {
+    this.confirmed = true,
+    int? readRevision,
+    this.hostSnapshot = false,
+  }) : readRevision = readRevision ?? revision;
   final ReadListIdentity? identity;
   final Object client;
   final DateTime at;
   final int revision;
   final int readRevision;
   final bool confirmed;
+
+  /// A host-cache snapshot shown (read-only) before this connection confirmed
+  /// it. It stays current while the connection is still open, and also while
+  /// the connection is away, so an offline drawer can show the last inventory.
+  final bool hostSnapshot;
 }
 
 class ReadListEntry {
@@ -109,6 +121,14 @@ class ReadListCache {
     return value;
   }
 
+  /// Tags rows restored from the in-memory host cache as a display-only
+  /// preview for [client]: [put] refuses it and [current] accepts it for the
+  /// same identity while the host is offline or still loading.
+  T preview<T extends Object>(T value, ReadListIdentity? identity, Object client) {
+    _origins[value] = ReadListOrigin(identity, client, now(), ++_revision, confirmed: false, hostSnapshot: true);
+    return value;
+  }
+
   /// Re-filtering the same successful session list keeps its age, but changes
   /// the projection revision. Optimistic writes are never cached as success.
   T derive<T extends Object>(T value, ReadListOrigin? source, {bool confirmed = true}) {
@@ -120,6 +140,7 @@ class ReadListCache {
         ++_revision,
         confirmed: confirmed && source.confirmed,
         readRevision: source.readRevision,
+        hostSnapshot: source.hostSnapshot,
       );
     }
     return value;
@@ -129,7 +150,11 @@ class ReadListCache {
     final source = origin(value);
     // Explicit provider overrides may supply their own authoritative value.
     // Untagged values remain live-only: put() below never admits them.
-    return source == null || client != null && identical(source.client, client) && source.identity == identity;
+    if (source == null) return true;
+    if (source.hostSnapshot) {
+      return source.identity == identity && (client == null || identical(source.client, client));
+    }
+    return client != null && identical(source.client, client) && source.identity == identity;
   }
 
   T? get<T extends ReadListData>(ReadListKey? key) {
@@ -151,6 +176,19 @@ class ReadListCache {
   /// Invalidate every workspace projection after a server-confirmed mutation.
   void invalidateKind(ReadListKind kind, ReadListIdentity? identity) {
     final keys = _entries.keys.where((key) => key.kind == kind && key.identity == identity).toList();
+    for (final key in keys) {
+      _remove(key);
+    }
+    if (keys.isNotEmpty) {
+      _arm();
+      _notify();
+    }
+  }
+
+  /// Invalidate every projection of [kind] for all identities (account switch,
+  /// logout or host removal: the raw display snapshots are no longer trusted).
+  void invalidateKindEverywhere(ReadListKind kind) {
+    final keys = _entries.keys.where((key) => key.kind == kind).toList();
     for (final key in keys) {
       _remove(key);
     }

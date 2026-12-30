@@ -140,6 +140,20 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
   ReadListOrigin? _origin;
   Future<List<SessionSummary>>? _buildRead;
 
+  /// Identity and in-memory host-cache bookkeeping for this controller.
+  ReadListIdentity? _identity;
+  ReadListIdentity? _snapshotIdentity;
+  int _hostGeneration = 0;
+  bool _archivedKnown = false;
+  bool _hasSnapshot = false;
+
+  /// The rows on screen came from [SessionsHostStore] and this connection has
+  /// not confirmed them yet; they are shown read-only as a preview.
+  bool _servingCached = false;
+
+  /// When the active host's inventory was last confirmed by a full list.
+  DateTime? _confirmedAt;
+
   /// A refresh asked for while the build's list was being read: it reads
   /// once more after that one ([refresh]).
   Future<void>? _afterBuild;
@@ -183,7 +197,7 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
   static const titleRetryMax = Duration(minutes: 10);
 
   @override
-  Future<List<SessionSummary>> build() async {
+  FutureOr<List<SessionSummary>> build() {
     final r = ref;
     _listsOut = 0;
     _retireArchives();
@@ -201,18 +215,28 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     });
     final seq = ++_loadSeq;
     final host = ref.watch(activeHostProvider);
-    if (host != _host) {
-      // Rows of the previous host never mix into this one's. (Riverpod still
-      // shows them as the reload's previous value until the new list lands.)
+    final store = r.read(sessionsHostStoreProvider);
+    final hostChanged = host != _host;
+    _hostGeneration = store.generationOf(host);
+    if (hostChanged) {
+      // Rows of the previous host never mix into this one's. What that host
+      // last showed is already in [SessionsHostStore], to be restored at once
+      // when the user returns to it.
       _host = host;
       _all = const [];
       _deleted.clear();
       _deleting.clear();
       _archived = const {};
+      _archivedKnown = false;
       _origin = null;
+      _identity = null;
+      _snapshotIdentity = null;
       _titles.clear();
       _titleFailures.clear();
       _titlesUnsupported = null;
+      _hasSnapshot = false;
+      _servingCached = false;
+      _confirmedAt = null;
       _retireTitleReads();
     }
     // Events an earlier build's debounce had gathered land nowhere.
@@ -222,21 +246,76 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     // queued isn't read; a rebuild on the same connection carries them on.
     if (conn == null || !conn.hasDsh || !identical(_titleReads?.client, conn.client)) _retireTitleReads();
     _titleReads?.ref = r;
-    if (conn == null || !conn.hasDsh) {
-      _buildRead = null;
-      if (conn != null) {
+
+    // Watched even while the connection is away, so another principal's rows
+    // can never be served under this identity.
+    final identity = r.watch(readListIdentityProvider);
+    if (_identity != identity) {
+      // Another principal's snapshot must never be shown under this identity.
+      final staleSnapshot =
+          _hasSnapshot && _snapshotIdentity != null && identity != null && _snapshotIdentity != identity;
+      if ((_origin != null && _origin!.identity != identity) || staleSnapshot) {
         _all = const [];
         _archived = const {};
+        _archivedKnown = false;
         _origin = null;
+        _snapshotIdentity = null;
+        _hasSnapshot = false;
+        _servingCached = false;
+        _confirmedAt = null;
+        _deleted.clear();
+        _titles.clear();
+        _titleFailures.clear();
+        _titlesUnsupported = null;
+        _retireTitleReads();
       }
-      return r.read(readListCacheProvider).stamp(<SessionSummary>[], null, Object());
+      _identity = identity;
     }
-    final identity = r.watch(readListIdentityProvider);
-    if (_origin != null && _origin!.identity != identity) {
-      _all = const [];
-      _archived = const {};
-      _origin = null;
+
+    if (!_hasSnapshot) {
+      // Fresh mount, a host switch, or rows just dropped for another identity:
+      // restore this host's last successful inventory. It stays display-only
+      // (a preview origin) until a list for this host and identity confirms it.
+      final entry = store.read(host);
+      if (entry != null) {
+        if (entry.identity == null || identity == null || entry.identity == identity) {
+          _restoreFrom(entry);
+        } else {
+          // Saved under another principal: never show it here, and drop it.
+          store.clearHost(host);
+          _hostGeneration = store.generationOf(host);
+        }
+      }
     }
+
+    if (conn == null || !conn.hasDsh) {
+      store.noteServing(host, offline: true, fromCache: _servingCached);
+      if (!_hasSnapshot) {
+        _buildRead = null;
+        store.cancelActive(host);
+        return Future<List<SessionSummary>>.value(
+          r.read(readListCacheProvider).stamp(<SessionSummary>[], null, Object()),
+        );
+      }
+      // Keep showing this host's last inventory while the connection is away.
+      // The pending refresh makes the drawer treat it as read-only; a live-list
+      // origin keeps its confirmed provenance so existing validation still
+      // falls back to [ReadListCache] for workspace/registry checks.
+      _buildRead = null;
+      store.cancelActive(host);
+      r.read(readListCacheProvider).beginRefresh(ReadListKind.sessions, identity);
+      return _visible();
+    }
+
+    // A live connection: tag restored rows as a preview bound to this client
+    // so the drawer can show them read-only while a list confirms them.
+    final cache = r.read(readListCacheProvider);
+    if (_hasSnapshot && (_servingCached || _origin == null)) {
+      _origin = cache.preview(_all, identity, conn.client);
+      _servingCached = true;
+    }
+    store.noteServing(host, offline: false, fromCache: _servingCached);
+
     // Only a waiting or sending archive has anything to retire; otherwise a
     // mux state change must not republish the list mid-load.
     final muxChanges = conn.client.mux.states.listen((_) {
@@ -275,10 +354,15 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     void syncArchived(List<String>? archived, {required bool emit}) {
       if (!r.mounted || archived == null) return;
       final next = archived.toSet();
-      if (next.length == _archived.length && _archived.containsAll(next)) return;
-      _archived = next;
+      final learned = !_archivedKnown;
+      _archivedKnown = true;
+      final changed = next.length != _archived.length || !_archived.containsAll(next);
+      if (changed) _archived = next;
       // While a list loads, it picks the new set up itself.
-      if (emit && state.hasValue && !state.isLoading) state = AsyncData(_visible());
+      if (emit && (changed || learned) && state.hasValue && !state.isLoading) state = AsyncData(_visible());
+      // Before the first successful list there is no inventory to snapshot;
+      // the load that lands takes this archive set with it.
+      if ((changed || learned) && _hasSnapshot) _persistLive();
     }
 
     final archivedProvider = workspacesProvider.select((w) => w.ready ? w.archivedSessionIds : null);
@@ -290,7 +374,56 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
       _titlesLanded = null;
       unawaited(sub.cancel());
     });
+
+    if (hostChanged && _hasSnapshot) {
+      // Returning to a host whose inventory is known: show it now and refresh
+      // behind it. A failure keeps these rows and surfaces through the status.
+      _buildRead = null;
+      final shown = _visible();
+      unawaited(_refreshNow(identity: identity));
+      return shown;
+    }
     return _buildRead = _load(r, conn.client, seq, identity);
+  }
+
+  SessionListSnapshot _makeSnapshot() => SessionListSnapshot(
+    rows: List<SessionSummary>.unmodifiable(_all),
+    archived: Set<String>.unmodifiable(_archived),
+    archivedKnown: _archivedKnown,
+    titles: Map<String, SessionTitleRead>.unmodifiable(_titles),
+    deleted: Set<String>.unmodifiable(_deleted),
+    identity: _identity,
+    updatedAt: _confirmedAt ?? DateTime.now(),
+  );
+
+  void _restoreFrom(SessionListSnapshot entry) {
+    // A prefetch may have refreshed rows while a locally confirmed deletion
+    // fence still applies; the fence wins until the next full list.
+    _all = entry.rows.where((s) => !entry.deleted.contains(s.sessionId)).toList();
+    _archived = Set<String>.of(entry.archived);
+    _archivedKnown = entry.archivedKnown;
+    _titles
+      ..clear()
+      ..addAll(entry.titles);
+    _deleted
+      ..clear()
+      ..addAll(entry.deleted);
+    _origin = null;
+    _snapshotIdentity = entry.identity;
+    _hasSnapshot = true;
+    _servingCached = true;
+    _confirmedAt = entry.updatedAt;
+  }
+
+  /// Saves what the active host has shown so far, so a later switch back to it
+  /// (or a fresh controller on the same store) shows it at once.
+  void _persistLive() {
+    final host = _host;
+    if (host == null || !ref.mounted) return;
+    final store = ref.read(sessionsHostStoreProvider);
+    if (_hostGeneration != store.generationOf(host)) return;
+    if (host != ref.read(activeHostProvider)) return;
+    store.saveActive(host, _makeSnapshot());
   }
 
   Future<List<SessionSummary>> _load(
@@ -312,27 +445,60 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
         r.read(workspacesProvider).ready;
     final filter = canFilter ? view : null;
     final archived = _archived;
+    final store = r.read(sessionsHostStoreProvider);
+    final loadHost = _host;
+    final attempt = loadHost == null ? null : store.beginActiveLoad(loadHost);
+    var finished = false;
+    void finish({SessionListSnapshot? snapshot, bool confirmed = false, Object? error}) {
+      // A superseded load must not clear the newer load's loading state.
+      if (finished || attempt == null || seq != _loadSeq) return;
+      finished = true;
+      store.finishActiveLoad(attempt, snapshot: snapshot, confirmed: confirmed, error: error);
+    }
+
     final List<SessionSummary> sessions;
     _listsOut++;
     try {
       sessions = filter == null ? await client.listSessions() : await client.listSessionsFor(filter);
+    } catch (error) {
+      finish(error: error);
+      rethrow;
     } finally {
       if (r.mounted) _listsOut--;
     }
-    if (!r.mounted) return const [];
-    if (generation != null && !identical(client.mux.generation, generation)) return _visible();
+    if (!r.mounted) {
+      finish();
+      return const [];
+    }
+    if (generation != null && !identical(client.mux.generation, generation)) {
+      finish();
+      return _visible();
+    }
     // An archive or restore may have moved a row across the boundary mid-read.
-    if (filter != null && !identical(archived, _archived)) return _visible();
+    if (filter != null && !identical(archived, _archived)) {
+      finish();
+      return _visible();
+    }
     if (seq == _loadSeq) {
       // A list already in flight when deletion completed may still contain
       // the old row. Only a server-confirmed deletion adds this host's fence.
       final rows = filter == null ? sessions : _mergePartition(sessions, filter);
       _all = rows.where((s) => !_deleted.contains(s.sessionId)).toList();
+      _hasSnapshot = true;
+      _identity = identity;
       if (filter != SessionArchiveFilter.archived) {
         final cache = r.read(readListCacheProvider);
         cache.stamp(_all, identity, client);
         _origin = cache.origin(_all);
+        _snapshotIdentity = identity;
+        _servingCached = false;
+        _confirmedAt = DateTime.now();
         _readTitles(r, client);
+        finish(snapshot: _makeSnapshot(), confirmed: true);
+      } else {
+        // An archived partition reply refreshes those rows; only a full list
+        // confirms the whole inventory and clears the cached-preview state.
+        finish(snapshot: _makeSnapshot());
       }
     }
     return _visible();
@@ -394,6 +560,7 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     final at = _all.indexWhere((s) => s.sessionId == row.sessionId);
     _all = at < 0 ? [..._all, row] : (List.of(_all)..[at] = row);
     state = AsyncData(_visible());
+    _persistLive();
     return true;
   }
 
@@ -570,6 +737,7 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
       _titlesLanded = null;
       if (!r.mounted) return;
       if (state.hasValue && !state.isLoading) state = AsyncData(_visible());
+      _persistLive();
     });
   }
 
@@ -620,17 +788,17 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     return _refreshNow(view: view);
   }
 
-  Future<void> _refreshNow({SessionArchiveFilter? view, bool silent = false}) async {
+  Future<void> _refreshNow({SessionArchiveFilter? view, bool silent = false, ReadListIdentity? identity}) async {
     final r = ref;
     final conn = r.read(readListLiveConnectionProvider);
     if (conn == null || !conn.hasDsh) return;
     final seq = ++_loadSeq;
-    final identity = r.read(readListIdentityProvider);
+    final currentIdentity = identity ?? r.read(readListIdentityProvider);
     final cache = r.read(readListCacheProvider);
     // An opportunistic read must not switch the drawer to read-only every 8s.
-    final activity = silent ? null : cache.beginRefresh(ReadListKind.sessions, identity);
+    final activity = silent ? null : cache.beginRefresh(ReadListKind.sessions, currentIdentity);
     try {
-      final sessions = await _load(r, conn.client, seq, identity, view: view);
+      final sessions = await _load(r, conn.client, seq, currentIdentity, view: view);
       if (r.mounted && seq == _loadSeq) {
         state = AsyncData(sessions);
         if (activity != null) cache.finishRefresh(ReadListKind.sessions, activity);
@@ -829,7 +997,11 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
           }
           final result = await conn.client.archiveSession(id, stopActivity: true);
           archived.add(id);
-          if (pending.owned) _archived = result.toSet();
+          if (pending.owned) {
+            _archived = result.toSet();
+            _archivedKnown = true;
+            _persistLive();
+          }
         } catch (_) {
           failed.add(id);
         }
@@ -917,6 +1089,7 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     _titleFailures.remove(sessionId);
     _titleReads?.queue.removeWhere((s) => s.sessionId == sessionId);
     if (state.hasValue && !state.isLoading) state = AsyncData(_visible());
+    _persistLive();
   }
 
   Future<void> archive(String sessionId) async {
@@ -1154,3 +1327,330 @@ class CurrentSessionController extends Notifier<String?> {
 }
 
 final currentSessionProvider = NotifierProvider<CurrentSessionController, String?>(CurrentSessionController.new);
+
+/// What the app remembers of one host's last successful session inventory:
+/// raw `session/list` rows, the archive projection, titles read for them and
+/// the deletion fence. Process-local only, keyed by canonical [HostRef].
+class SessionListSnapshot {
+  const SessionListSnapshot({
+    required this.rows,
+    this.archived = const {},
+    this.archivedKnown = false,
+    this.titles = const {},
+    this.deleted = const {},
+    this.identity,
+    this.updatedAt,
+  });
+
+  final List<SessionSummary> rows;
+  final Set<String> archived;
+  final bool archivedKnown;
+  final Map<String, SessionTitleRead> titles;
+  final Set<String> deleted;
+  final ReadListIdentity? identity;
+  final DateTime? updatedAt;
+}
+
+/// A load or prefetch started against [SessionsHostStore]; only the latest
+/// attempt of a host (and a generation that was not cleared meanwhile) may
+/// finish it.
+class SessionsAttempt {
+  const SessionsAttempt._(this.host, this.generation, this.version, this.attempt);
+  final HostRef host;
+  final int generation;
+  final int version;
+  final int attempt;
+}
+
+enum SessionsSyncPhase { idle, loading, ready, failed, offline }
+
+/// Observable state of a host's cached inventory and the latest attempt.
+class SessionsSyncStatus {
+  const SessionsSyncStatus({
+    required this.host,
+    this.hasSnapshot = false,
+    this.archivedKnown = false,
+    this.loading = false,
+    this.prefetching = false,
+    this.failed = false,
+    this.error,
+    this.offline = false,
+    this.servedFromCache = false,
+    this.lastSuccessAt,
+    this.lastAttemptAt,
+  });
+
+  final HostRef host;
+  final bool hasSnapshot;
+  final bool archivedKnown;
+  final bool loading;
+  final bool prefetching;
+  final bool failed;
+  final Object? error;
+  final bool offline;
+  final bool servedFromCache;
+  final DateTime? lastSuccessAt;
+  final DateTime? lastAttemptAt;
+
+  SessionsSyncPhase get phase {
+    if (loading) return SessionsSyncPhase.loading;
+    if (failed) return SessionsSyncPhase.failed;
+    if (offline) return SessionsSyncPhase.offline;
+    if (hasSnapshot) return SessionsSyncPhase.ready;
+    return SessionsSyncPhase.idle;
+  }
+
+  /// Rows exist but are not (or no longer) confirmed by the live connection.
+  bool get stale => hasSnapshot && (loading || failed || offline || servedFromCache);
+}
+
+class _HostSync {
+  bool loading = false;
+  bool prefetching = false;
+  bool failed = false;
+  bool offline = false;
+  bool servedFromCache = false;
+  Object? error;
+  DateTime? lastAttemptAt;
+  DateTime? lastSuccessAt;
+  int activeAttempt = 0;
+  int prefetchAttempt = 0;
+}
+
+/// Process-local, bounded-by-hosts store of each host's last successful
+/// session inventory. A refresh failure never removes an entry; logout, host
+/// removal and account switches call [clearWhere].
+class SessionsHostStore {
+  final _entries = <HostRef, SessionListSnapshot>{};
+  final _versions = <HostRef, int>{};
+  final _generations = <HostRef, int>{};
+  final _sync = <HostRef, _HostSync>{};
+  final _changes = StreamController<void>.broadcast();
+  bool _closed = false;
+
+  Stream<void> get changes => _changes.stream;
+
+  SessionListSnapshot? read(HostRef host) => _entries[host];
+
+  int generationOf(HostRef host) => _generations[host] ?? 0;
+
+  int versionOf(HostRef host) => _versions[host] ?? 0;
+
+  _HostSync _syncFor(HostRef host) => _sync.putIfAbsent(host, _HostSync.new);
+
+  SessionsSyncStatus status(HostRef host) {
+    final entry = _entries[host];
+    final sync = _sync[host];
+    return SessionsSyncStatus(
+      host: host,
+      hasSnapshot: entry != null,
+      archivedKnown: entry?.archivedKnown ?? false,
+      loading: sync?.loading ?? false,
+      prefetching: sync?.prefetching ?? false,
+      failed: sync?.failed ?? false,
+      error: sync?.error,
+      offline: sync?.offline ?? false,
+      servedFromCache: sync?.servedFromCache ?? false,
+      lastSuccessAt: sync?.lastSuccessAt ?? entry?.updatedAt,
+      lastAttemptAt: sync?.lastAttemptAt,
+    );
+  }
+
+  SessionsAttempt beginActiveLoad(HostRef host) {
+    final sync = _syncFor(host);
+    sync
+      ..activeAttempt += 1
+      ..loading = true
+      ..lastAttemptAt = DateTime.now();
+    _notify();
+    return SessionsAttempt._(host, generationOf(host), versionOf(host), sync.activeAttempt);
+  }
+
+  bool finishActiveLoad(
+    SessionsAttempt token, {
+    SessionListSnapshot? snapshot,
+    bool confirmed = false,
+    Object? error,
+  }) {
+    if (_closed || token.generation != generationOf(token.host)) return false;
+    final sync = _syncFor(token.host);
+    if (sync.activeAttempt != token.attempt) return false;
+    sync.loading = false;
+    if (error != null) {
+      // Keep the previous snapshot and say why the refresh failed.
+      sync
+        ..failed = true
+        ..error = error;
+      _notify();
+      return false;
+    }
+    sync
+      ..failed = false
+      ..error = null;
+    if (confirmed) {
+      sync
+        ..servedFromCache = false
+        ..offline = false
+        ..lastSuccessAt = DateTime.now();
+    }
+    if (snapshot != null) _save(token.host, snapshot);
+    _notify();
+    return true;
+  }
+
+  /// A build that shows rows without starting a read retires any older
+  /// attempt, so its late reply or failure cannot flip this state.
+  void cancelActive(HostRef host) {
+    final sync = _sync[host];
+    if (sync == null) return;
+    sync.activeAttempt += 1;
+    if (sync.loading) {
+      sync.loading = false;
+      _notify();
+    }
+  }
+
+  SessionsAttempt beginPrefetch(HostRef host) {
+    final sync = _syncFor(host);
+    sync
+      ..prefetchAttempt += 1
+      ..prefetching = true
+      ..lastAttemptAt = DateTime.now();
+    _notify();
+    return SessionsAttempt._(host, generationOf(host), versionOf(host), sync.prefetchAttempt);
+  }
+
+  bool finishPrefetch(SessionsAttempt token, {SessionListSnapshot? snapshot, Object? error}) {
+    if (_closed || token.generation != generationOf(token.host)) return false;
+    final sync = _syncFor(token.host);
+    if (sync.prefetchAttempt != token.attempt) return false;
+    sync.prefetching = false;
+    if (token.version != versionOf(token.host)) {
+      // A confirmed list landed meanwhile (or the entries were replaced); its
+      // snapshot is newer than this prefetch. Keep the old entry on failure.
+      _notify();
+      return false;
+    }
+    if (error != null) {
+      sync
+        ..failed = true
+        ..error = error;
+      _notify();
+      return false;
+    }
+    if (snapshot != null) {
+      // A prefetch only refreshes the rows. Archive membership, titles,
+      // deletion fences and the principal the entry was confirmed under come
+      // from the host's workspace stream / last active load, never from a bare
+      // `session/list`; replacing them here would make archived rows look
+      // active for a host that was visited before.
+      final existing = _entries[token.host];
+      _save(
+        token.host,
+        SessionListSnapshot(
+          rows: List<SessionSummary>.unmodifiable(snapshot.rows),
+          archived: existing?.archived ?? const {},
+          archivedKnown: existing?.archivedKnown ?? false,
+          titles: existing?.titles ?? const {},
+          deleted: existing?.deleted ?? const {},
+          identity: existing?.identity,
+          updatedAt: snapshot.updatedAt,
+        ),
+      );
+      sync
+        ..failed = false
+        ..error = null
+        ..lastSuccessAt = DateTime.now();
+    }
+    _notify();
+    return true;
+  }
+
+  void saveActive(HostRef host, SessionListSnapshot snapshot) {
+    if (_closed) return;
+    _save(host, snapshot);
+    _notify();
+  }
+
+  void noteServing(HostRef host, {required bool offline, required bool fromCache}) {
+    final sync = _syncFor(host);
+    if (sync.offline == offline && sync.servedFromCache == fromCache) return;
+    sync
+      ..offline = offline
+      ..servedFromCache = fromCache;
+    _notify();
+  }
+
+  void clearHost(HostRef host) => clearWhere((h) => h == host);
+
+  /// Drops entries and in-flight attempts for matching hosts and bumps their
+  /// generation so a late reply from before the clear lands nowhere.
+  void clearWhere(bool Function(HostRef host) test) {
+    final hosts = <HostRef>{
+      ..._entries.keys.where(test),
+      ..._sync.keys.where(test),
+      ..._generations.keys.where(test),
+    };
+    if (hosts.isEmpty) return;
+    for (final host in hosts) {
+      _entries.remove(host);
+      _sync.remove(host);
+      _generations[host] = generationOf(host) + 1;
+      _versions.remove(host);
+    }
+    _notify();
+  }
+
+  void clearAll() => clearWhere((_) => true);
+
+  void _save(HostRef host, SessionListSnapshot snapshot) {
+    _entries[host] = snapshot;
+    _versions[host] = versionOf(host) + 1;
+  }
+
+  void _notify() {
+    if (!_closed) _changes.add(null);
+  }
+
+  void dispose() {
+    if (_closed) return;
+    _closed = true;
+    unawaited(_changes.close());
+  }
+}
+
+final sessionsHostStoreProvider = Provider<SessionsHostStore>((ref) {
+  final store = SessionsHostStore();
+  ref.onDispose(store.dispose);
+  return store;
+});
+
+/// Latest cached-inventory status of [host] (snapshot presence, background
+/// refresh, failure, offline, prefetch). Survives connection and screen changes.
+final sessionsHostStatusProvider = StreamProvider.family<SessionsSyncStatus, HostRef>((ref, host) {
+  final store = ref.watch(sessionsHostStoreProvider);
+  StreamController<SessionsSyncStatus>? controller;
+  StreamSubscription<void>? sub;
+  void emit() {
+    final c = controller;
+    if (c != null && !c.isClosed) c.add(store.status(host));
+  }
+
+  controller = StreamController<SessionsSyncStatus>(
+    onListen: () {
+      emit();
+      sub = store.changes.listen((_) => emit());
+    },
+    onCancel: () async {
+      await sub?.cancel();
+      sub = null;
+    },
+  );
+  ref.onDispose(() {
+    unawaited(sub?.cancel());
+    sub = null;
+    final c = controller;
+    if (c != null && !c.isClosed) unawaited(c.close());
+  });
+  return controller!.stream;
+});

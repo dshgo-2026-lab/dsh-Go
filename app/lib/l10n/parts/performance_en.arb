@@ -33,5 +33,10 @@
   "performanceRefreshHintOhos": "Auto: fastest while things move, handed back when still; Max: always fastest, more battery and heat; System: asks for nothing extra.",
   "performanceFrameCache": "Frame cache",
   "performanceFrameCacheHint": "Smoother, with slightly more touch delay",
-  "searchKwRefreshRate": "refresh rate high refresh 120Hz 90Hz smooth"
+  "searchKwRefreshRate": "refresh rate high refresh 120Hz 90Hz smooth",
+  "performanceKeepAwake": "Keep screen on automatically",
+  "performanceKeepAwakeHint": "Keeps the screen on while the engine runs so tasks are less likely to be interrupted; turning it off does not change system settings.",
+  "performanceKeepAwakeForced": "Disabled by the DSH_GO_KEEP_AWAKE=0 environment variable; it cannot be turned on here.",
+  "performanceKeepAwakeFailed": "Could not save the setting. Please try again.",
+  "performanceKeepAwakeUnavailable": "This switch is not available in this version."
 }

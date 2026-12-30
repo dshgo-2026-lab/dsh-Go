@@ -18994,6 +18994,23 @@ class L10nEn extends L10n {
   String get searchKwRefreshRate => 'refresh rate high refresh 120Hz 90Hz smooth';
 
   @override
+  String get performanceKeepAwake => 'Keep screen on automatically';
+
+  @override
+  String get performanceKeepAwakeHint =>
+      'Keeps the screen on while the engine runs so tasks are less likely to be interrupted; turning it off does not change system settings.';
+
+  @override
+  String get performanceKeepAwakeForced =>
+      'Disabled by the DSH_GO_KEEP_AWAKE=0 environment variable; it cannot be turned on here.';
+
+  @override
+  String get performanceKeepAwakeFailed => 'Could not save the setting. Please try again.';
+
+  @override
+  String get performanceKeepAwakeUnavailable => 'This switch is not available in this version.';
+
+  @override
   String get petActionSending => 'Sending…';
 
   @override

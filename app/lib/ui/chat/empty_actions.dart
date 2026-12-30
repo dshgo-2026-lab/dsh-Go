@@ -267,6 +267,33 @@ abstract final class SuggestionCardMetrics {
   /// Badge → text.
   static const badgeGap = 12.0;
 
+  /// The trailing circle: gap, box, and glyph.
+  static const arrowGap = 8.0;
+  static const arrow = 28.0;
+  static const arrowGlyph = 16.0;
+
+  /// A slightly smaller circle for full-width phones where the regular one
+  /// would crowd the detail line, but hiding it is not yet necessary.
+  static const cozyArrowGap = 6.0;
+  static const cozyArrow = 24.0;
+  static const cozyArrowGlyph = 14.0;
+
+  /// Narrow (compact) cards drop the trailing circle and take one step less
+  /// padding and badge, so the title and detail stay whole instead of wrapping
+  /// a single orphan glyph.
+  static const compactPadH = 9.0;
+  static const compactPadV = 10.0;
+  static const compactBadge = 28.0;
+  static const compactGlyph = 16.0;
+  static const compactBadgeGap = 8.0;
+  static const compactTitleSize = 13.0;
+
+  /// What a card spends beside its text at each density: both paddings, the
+  /// badge and its gap, plus the trailing circle when it carries one.
+  static const regularInset = padH * 2 + badge + badgeGap + arrowGap + arrow;
+  static const cozyInset = padH * 2 + badge + badgeGap + cozyArrowGap + cozyArrow;
+  static const compactInset = compactPadH * 2 + compactBadge + compactBadgeGap;
+
   /// Below this a cell leaves the text too little room beside the badge, and
   /// the cards go one per row instead.
   static const minCell = 150.0;
@@ -276,6 +303,120 @@ abstract final class SuggestionCardMetrics {
   static const desktopPadH = 14.0;
   static const desktopPadV = 13.0;
   static const desktopBadge = 36.0;
+}
+
+/// The title style of a suggestion card. Compact cards set the stock 14 down
+/// one step to 13; packs whose own title is already smaller keep their size.
+TextStyle? suggestionTitleStyle(BuildContext context, {required bool plain, bool dense = false}) {
+  final base = Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: plain ? FontWeight.w600 : null);
+  if (!dense) return base;
+  final size = base?.fontSize ?? 14.0;
+  return base?.copyWith(
+    fontSize: size > SuggestionCardMetrics.compactTitleSize ? SuggestionCardMetrics.compactTitleSize : size,
+  );
+}
+
+/// Whether [text] lays out on one line within [maxWidth].
+bool _fitsOnOneLine(
+  String text,
+  TextStyle? style, {
+  required double maxWidth,
+  required TextScaler textScaler,
+  required TextDirection textDirection,
+}) {
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: style),
+    textDirection: textDirection,
+    textScaler: textScaler,
+    maxLines: 1,
+  )..layout(maxWidth: math.max(0.0, maxWidth));
+  final ok = !painter.didExceedMaxLines;
+  painter.dispose();
+  return ok;
+}
+
+/// The natural width of [text] on one line.
+double _textWidth(
+  String text,
+  TextStyle? style, {
+  required TextScaler textScaler,
+  required TextDirection textDirection,
+}) {
+  final painter = TextPainter(
+    text: TextSpan(text: text, style: style),
+    textDirection: textDirection,
+    textScaler: textScaler,
+    maxLines: 1,
+  )..layout();
+  final width = painter.width;
+  painter.dispose();
+  return width;
+}
+
+/// Breaks a title that is too wide for one line into two evenly balanced lines:
+/// at a space when there is one, otherwise between wide (CJK) glyphs around the
+/// middle. Returns null when the title already fits on one line, or when there
+/// is no sensible break (a single long word), in which case the text wraps
+/// naturally. The semantics label always keeps the unbroken title.
+String? _balancedSuggestionTitle({
+  required String label,
+  required TextStyle? style,
+  required double maxWidth,
+  required TextScaler textScaler,
+  required TextDirection textDirection,
+}) {
+  if (maxWidth <= 0) return null;
+  if (_textWidth(label, style, textScaler: textScaler, textDirection: textDirection) <= maxWidth) return null;
+  final runes = label.runes.toList(growable: false);
+  if (runes.length < 2) return null;
+  bool isSpace(int rune) => rune == 0x20 || rune == 0x09 || rune == 0x0A || rune == 0x0D;
+  (String, String)? best;
+  var bestOverflow = true;
+  var bestWidest = double.infinity;
+  var bestImbalance = double.infinity;
+  var bestAtSpace = false;
+  void consider(String left, String right, {required bool atSpace}) {
+    final l = left.trim();
+    final r = right.trim();
+    if (l.isEmpty || r.isEmpty) return;
+    final lw = _textWidth(l, style, textScaler: textScaler, textDirection: textDirection);
+    final rw = _textWidth(r, style, textScaler: textScaler, textDirection: textDirection);
+    final overflow = lw > maxWidth + 0.5 || rw > maxWidth + 0.5;
+    final widest = math.max(lw, rw);
+    final imbalance = (lw - rw).abs();
+    final better = best == null ||
+        (overflow != bestOverflow
+            ? !overflow
+            : widest < bestWidest - 0.5
+                ? true
+                : widest > bestWidest + 0.5
+                    ? false
+                    : atSpace != bestAtSpace
+                        ? atSpace
+                        : imbalance < bestImbalance - 0.5);
+    if (better) {
+      best = (l, r);
+      bestOverflow = overflow;
+      bestWidest = widest;
+      bestImbalance = imbalance;
+      bestAtSpace = atSpace;
+    }
+  }
+
+  for (var i = 1; i < runes.length; i++) {
+    if (isSpace(runes[i])) {
+      consider(String.fromCharCodes(runes.sublist(0, i)), String.fromCharCodes(runes.sublist(i + 1)), atSpace: true);
+    }
+  }
+  for (var i = 1; i < runes.length; i++) {
+    final before = runes[i - 1];
+    final after = runes[i];
+    if (!isSpace(before) && !isSpace(after) && before > 0x7F && after > 0x7F) {
+      consider(String.fromCharCodes(runes.sublist(0, i)), String.fromCharCodes(runes.sublist(i)), atSpace: false);
+    }
+  }
+  if (best == null) return null;
+  return '${best!.$1}\n${best!.$2}';
 }
 
 /// The hairline around a quiet card: the same weight as the chips' fill.
@@ -294,6 +435,10 @@ class SuggestionCard extends StatelessWidget {
     this.enabled = true,
     this.showDetail = true,
     this.detailMaxLines = 1,
+    this.dense = false,
+    this.smallArrow = false,
+    this.displayTitle,
+    this.titleMaxLines,
   });
 
   final ChatSuggestion suggestion;
@@ -307,6 +452,22 @@ class SuggestionCard extends StatelessWidget {
 
   /// 2 under a theme pack whose type is too wide for one line (see [SuggestionCards]).
   final int detailMaxLines;
+
+  /// Compact metrics for narrow cards: no trailing circle, a smaller badge, a
+  /// tighter inset and a 13-step title (see [SuggestionCards]).
+  final bool dense;
+
+  /// Uses the 24-step trailing circle instead of the 28-step one on a
+  /// full-width phone where the regular circle would force the detail out.
+  final bool smallArrow;
+
+  /// The title to draw when [SuggestionCards] balanced it over two lines; the
+  /// original [ChatSuggestion.label] is still what screen readers announce.
+  final String? displayTitle;
+
+  /// Overrides the title's line budget; defaults to one line while a detail is
+  /// shown and two otherwise.
+  final int? titleMaxLines;
 
   @override
   Widget build(BuildContext context) {
@@ -326,6 +487,14 @@ class SuggestionCard extends StatelessWidget {
     // accent instead of four identical grey slabs. Packs keep their own style.
     final plain = themeStyle.pack == null;
     final dark = theme.brightness == Brightness.dark;
+    final padH = dense ? SuggestionCardMetrics.compactPadH : SuggestionCardMetrics.padH;
+    final padV = dense ? SuggestionCardMetrics.compactPadV : SuggestionCardMetrics.padV;
+    final badgeSize = dense ? SuggestionCardMetrics.compactBadge : SuggestionCardMetrics.badge;
+    final glyphSize = dense ? SuggestionCardMetrics.compactGlyph : SuggestionCardMetrics.glyph;
+    final badgeGap = dense ? SuggestionCardMetrics.compactBadgeGap : SuggestionCardMetrics.badgeGap;
+    final titleStyle = suggestionTitleStyle(context, plain: plain, dense: dense)?.copyWith(
+      color: theme.colorScheme.onSurface,
+    );
     final ShapeBorder shape = plain
         ? AppShape.outlined(tint.withValues(alpha: dark ? 0.32 : 0.24), radius: AppShape.xl, width: 1.0)
         : switch (cardVariant) {
@@ -395,9 +564,9 @@ class SuggestionCard extends StatelessWidget {
             onTap: tap,
             customBorder: shape,
             child: Padding(
-              padding: const EdgeInsets.symmetric(
-                horizontal: SuggestionCardMetrics.padH,
-                vertical: SuggestionCardMetrics.padV,
+              padding: EdgeInsets.symmetric(
+                horizontal: padH,
+                vertical: padV,
               ),
               child: Row(
                 children: [
@@ -407,24 +576,21 @@ class SuggestionCard extends StatelessWidget {
                       shape: const SquircleBorder(borderRadius: AppShape.radiusSm),
                     ),
                     child: SizedBox.square(
-                      dimension: SuggestionCardMetrics.badge,
-                      child: Icon(suggestion.icon, size: SuggestionCardMetrics.glyph, color: iconColor),
+                      dimension: badgeSize,
+                      child: Icon(suggestion.icon, size: glyphSize, color: iconColor),
                     ),
                   ),
-                  const SizedBox(width: SuggestionCardMetrics.badgeGap),
+                  SizedBox(width: badgeGap),
                   Expanded(
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          suggestion.label,
-                          maxLines: showDetail && detail != null ? 1 : 2,
+                          displayTitle ?? suggestion.label,
+                          maxLines: titleMaxLines ?? (showDetail && detail != null ? 1 : 2),
                           overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            color: theme.colorScheme.onSurface,
-                            fontWeight: plain ? FontWeight.w600 : null,
-                          ),
+                          style: titleStyle,
                         ),
                         if (showDetail && detail != null) ...[
                           const SizedBox(height: 1),
@@ -438,16 +604,20 @@ class SuggestionCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (plain) ...[
-                    const SizedBox(width: 8),
+                  if (plain && !dense) ...[
+                    SizedBox(width: smallArrow ? SuggestionCardMetrics.cozyArrowGap : SuggestionCardMetrics.arrowGap),
                     Container(
-                      width: 28,
-                      height: 28,
+                      width: smallArrow ? SuggestionCardMetrics.cozyArrow : SuggestionCardMetrics.arrow,
+                      height: smallArrow ? SuggestionCardMetrics.cozyArrow : SuggestionCardMetrics.arrow,
                       decoration: BoxDecoration(
                         color: tint.withValues(alpha: dark ? 0.16 : 0.10),
                         shape: BoxShape.circle,
                       ),
-                      child: Icon(AppIcons.forward, size: 16, color: iconColor),
+                      child: Icon(
+                        AppIcons.forward,
+                        size: smallArrow ? SuggestionCardMetrics.cozyArrowGlyph : SuggestionCardMetrics.arrowGlyph,
+                        color: iconColor,
+                      ),
                     ),
                   ],
                 ],
@@ -648,34 +818,104 @@ class SuggestionCards extends StatelessWidget {
         final gap = desktop ? SuggestionCardMetrics.desktopGap : SuggestionCardMetrics.gap;
         final padH = desktop ? SuggestionCardMetrics.desktopPadH : SuggestionCardMetrics.padH;
         final badge = desktop ? SuggestionCardMetrics.desktopBadge : SuggestionCardMetrics.badge;
-        final preferGrid = DshThemeStyle.of(context).emptyState.suggestionsDisplay == ThemeSuggestionsDisplay.grid;
+        final themeStyle = DshThemeStyle.of(context);
+        final preferGrid = themeStyle.emptyState.suggestionsDisplay == ThemeSuggestionsDisplay.grid;
         final minCell = preferGrid ? 128.0 : SuggestionCardMetrics.minCell;
         final cell = (constraints.maxWidth - gap) / 2;
         final columns = cell >= minCell ? 2 : 1;
-        // The room beside the badge; every detail on one line, or none.
-        final textWidth =
-            (columns == 2 ? cell : constraints.maxWidth) - 2 * padH - badge - SuggestionCardMetrics.badgeGap;
-        final detailStyle = Theme.of(context).textTheme.bodySmall;
-        bool fits(String text) {
-          final painter = TextPainter(
-            text: TextSpan(text: text, style: detailStyle),
-            textDirection: Directionality.of(context),
-            textScaler: MediaQuery.textScalerOf(context),
-            maxLines: 1,
-          )..layout(maxWidth: math.max(0, textWidth));
-          final ok = !painter.didExceedMaxLines;
-          painter.dispose();
-          return ok;
-        }
+        final columnWidth = columns == 2 ? cell : constraints.maxWidth;
+        final theme = Theme.of(context);
+        final plain = themeStyle.pack == null;
+        final titleStyle = suggestionTitleStyle(context, plain: plain);
+        final compactTitleStyle = suggestionTitleStyle(context, plain: plain, dense: true);
+        final detailStyle = theme.textTheme.bodySmall;
+        final textScaler = MediaQuery.textScalerOf(context);
+        final textDirection = Directionality.of(context);
+        bool fits(String text, TextStyle? style, double width) => _fitsOnOneLine(
+          text,
+          style,
+          maxWidth: width,
+          textScaler: textScaler,
+          textDirection: textDirection,
+        );
 
-        final oneLine = suggestions.every((s) => s.detail == null || fits(s.detail!));
+        // Room beside the badge in the card's regular dress, and in the
+        // arrowless compact dress that can trade the circle for text room.
+        final plainRoom = columnWidth - 2 * padH - badge - SuggestionCardMetrics.badgeGap;
+        final regularRoom = desktop ? plainRoom : columnWidth - SuggestionCardMetrics.regularInset;
+        final cozyRoom = columnWidth - SuggestionCardMetrics.cozyInset;
+        bool allFit(double room) => suggestions.every(
+          (s) =>
+              fits(s.label, titleStyle, room) &&
+              (s.detail == null || fits(s.detail!, detailStyle, room)),
+        );
+        bool titlesFit(double room) => suggestions.every((s) => fits(s.label, titleStyle, room));
+
+        // Responsive dress, chosen by measured text rather than a guessed
+        // screen width (so font scale and locale come along for free). The
+        // regular card keeps its 28-step circle and 14-step title whenever
+        // every title fits beside them, so a full-width phone stays as
+        // designed. Only when a title would wrap or lose glyphs does the card
+        // go compact: drop the circle, tighten padding/badge and step the
+        // title to 13, handing that width back to title and detail. Between
+        // the two, a 24-step circle is tried when it alone is enough to keep
+        // every detail line.
+        // Desktop glass cards and theme packs have no circle to trade, so they
+        // only go compact when their titles themselves would be cut.
+        final bool dense;
+        final bool smallArrow;
+        if (desktop) {
+          dense = false;
+          smallArrow = false;
+        } else if (plain) {
+          if (!titlesFit(regularRoom)) {
+            dense = true;
+            smallArrow = false;
+          } else if (allFit(regularRoom)) {
+            dense = false;
+            smallArrow = false;
+          } else if (allFit(cozyRoom)) {
+            dense = false;
+            smallArrow = true;
+          } else {
+            // Every title fits the regular card, but a detail line does not
+            // fit even with the smaller circle: keep the regular title and
+            // circle; `oneLine` below hides the details, as before.
+            dense = false;
+            smallArrow = false;
+          }
+        } else {
+          dense = !titlesFit(plainRoom);
+          smallArrow = false;
+        }
+        final textWidth = dense
+            ? columnWidth - SuggestionCardMetrics.compactInset
+            : plain && !desktop
+                ? (smallArrow ? cozyRoom : regularRoom)
+                : plainRoom;
+
+        // Every detail on one line, or none (unless a pack wraps them once).
+        final oneLine = suggestions.every((s) => s.detail == null || fits(s.detail!, detailStyle, textWidth));
         // A pack's type can be wider than the app's (a mono UI font): on a phone
         // that would drop every detail, so there they wrap once instead.
-        final wrapDetails = !oneLine && DshThemeStyle.of(context).pack != null;
+        final wrapDetails = !oneLine && themeStyle.pack != null;
         final showDetails = oneLine || wrapDetails;
 
         Widget card(int i) {
           final s = suggestions[i];
+          // A compact card keeps its title on one line when it can. When even
+          // that is too wide (large text, a very narrow window), the title is
+          // balanced over two lines instead of leaving a lone trailing glyph.
+          final compactTitleFits = !dense || fits(s.label, compactTitleStyle, textWidth);
+          final displayTitle = dense && !compactTitleFits
+              ? _balancedSuggestionTitle(
+                  label: s.label,
+                  style: compactTitleStyle,
+                  maxWidth: textWidth,
+                  textScaler: textScaler,
+                  textDirection: textDirection,
+                )
+              : null;
           return FadeSlideIn(
             index: firstIndex + i,
             child: AnimatedOpacity(
@@ -686,6 +926,10 @@ class SuggestionCards extends StatelessWidget {
                 enabled: enabled,
                 showDetail: showDetails,
                 detailMaxLines: wrapDetails ? 2 : 1,
+                dense: dense,
+                smallArrow: smallArrow,
+                displayTitle: displayTitle,
+                titleMaxLines: dense ? (compactTitleFits ? 1 : 2) : null,
                 onTap: () => onSuggestion(s),
               ),
             ),
