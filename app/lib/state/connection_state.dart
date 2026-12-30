@@ -3,6 +3,7 @@ import 'dart:collection';
 
 import 'package:dsh_client/dsh_client.dart';
 import 'package:dsh_remote/dsh_remote.dart' show GatewayException;
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../l10n/l10n.dart';
@@ -358,10 +359,58 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
 
   final HostRef host;
 
+  /// Waits between unsuccessful rounds of [HostLink.open]. A round already
+  /// contains the link's own bounded backoff; this keeps trying afterwards,
+  /// capped and only while this provider is alive and the app is in front.
+  Backoff? _retryBackoff;
+  Timer? _retryTimer;
+  int _retryGeneration = 0;
+
+  /// A failure the link itself has definitely given up on (its retry budget is
+  /// exhausted) and that is worth another round later. Login and other
+  /// permanent errors must not spin.
+  bool _retryableFailure(HostLink link) {
+    final status = link.status;
+    final error = status.error;
+    return status.phase == HostLinkPhase.failed &&
+        error != null &&
+        error.retryable &&
+        error.kind != HostLinkErrorKind.notLoggedIn;
+  }
+
+  void _cancelRetry() {
+    _retryTimer?.cancel();
+    _retryTimer = null;
+  }
+
+  void _armRetry(HostLink link, int generation) {
+    if (_retryTimer != null) return;
+    final backoff = _retryBackoff ??= Backoff(
+      initial: const Duration(seconds: 2),
+      max: const Duration(seconds: 30),
+      maxAttempts: null,
+    );
+    _retryTimer = Timer(backoff.next(), () {
+      _retryTimer = null;
+      if (!ref.mounted || generation != _retryGeneration) return;
+      if (!_retryableFailure(link)) return;
+      // In the background the OS may suspend us; leave the loop dormant and
+      // let the resume/network kick wake it immediately on return.
+      if (!_retryAppForeground()) return;
+      ref.invalidateSelf();
+    });
+  }
+
   @override
   Future<HostConnection?> build() async {
     final link = ref.watch(hostLinkProvider(host));
-    if (link == null) return null;
+    // This build owns retry scheduling; an older build's timer must not fire.
+    final generation = ++_retryGeneration;
+    _cancelRetry();
+    if (link == null) {
+      _retryBackoff = null;
+      return null;
+    }
     var name = ref.read(hostNameProvider(host));
 
     HostConnection wrap(DshClient client) => HostConnection(
@@ -400,20 +449,46 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
     final clients = link.clients.listen((client) => state = AsyncData(wrap(client)));
     // Agents on a computer have a host of their own, as long as this connection is kept.
     if (link is SshHostLink) ref.listen(agentHostProvider(host), (_, _) {});
-    // After a failed first open, the link may still come back on its own
-    // (network kick, "重试"): pick the client up then.
+    // After a failed open, the link may still come back on its own (network
+    // kick, "重试"): pick the client up then, or keep trying after its budget.
     final statuses = link.statuses.listen((s) {
-      if (s.isConnected && state.hasError && !state.isLoading) ref.invalidateSelf();
+      if (!ref.mounted || generation != _retryGeneration) return;
+      switch (s.phase) {
+        case HostLinkPhase.connected:
+          // A successful round clears the outer backoff for the next failure.
+          _retryBackoff = null;
+          _cancelRetry();
+          if (state.hasError && !state.isLoading) ref.invalidateSelf();
+        case HostLinkPhase.failed:
+          // Emitted before open's future settles; the timer survives the round.
+          if (_retryableFailure(link)) _armRetry(link, generation);
+        case HostLinkPhase.idle:
+        case HostLinkPhase.connecting:
+        case HostLinkPhase.reconnecting:
+          break;
+      }
+    });
+    // Network changes and returning to the foreground are immediate kicks for
+    // the link. If its kick retry is then exhausted, restart the outer wait.
+    final kicks = ref.read(networkKicksProvider).listen((_) {
+      if (!ref.mounted || generation != _retryGeneration) return;
+      _retryBackoff = null;
+      _cancelRetry();
+      if (!state.isLoading && _retryableFailure(link)) ref.invalidateSelf();
     });
     ref.onDispose(() {
       unawaited(clients.cancel());
       unawaited(statuses.cancel());
+      unawaited(kicks.cancel());
+      _cancelRetry();
     });
     return wrap(await link.open());
   }
 
   /// Gives up any backoff and connects again now.
   void retry() {
+    _retryBackoff = null;
+    _cancelRetry();
     if (host.kind == HostKind.ssh && !ref.read(hostsProvider).loaded) {
       // Loading the config makes the current observer build the matching link.
       unawaited(ref.read(hostsProvider.notifier).ready);
@@ -431,8 +506,24 @@ class RemoteConnectionController extends AsyncNotifier<HostConnection?> {
   }
 }
 
+/// Whether automatic retry timers should run. Without a Flutter binding (pure
+/// Dart tests) keep working; a backgrounded app waits for the resume kick.
+bool _retryAppForeground() {
+  try {
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    return lifecycle == null || lifecycle == AppLifecycleState.resumed;
+  } catch (_) {
+    return true;
+  }
+}
+
 final remoteConnectionProvider = AsyncNotifierProvider.autoDispose
-    .family<RemoteConnectionController, HostConnection?, HostRef>(RemoteConnectionController.new);
+    .family<RemoteConnectionController, HostConnection?, HostRef>(
+      RemoteConnectionController.new,
+      // Retries are owned by the controller above (capped, foreground-aware,
+      // and skipped for permanent errors); Riverpod's default budget is not.
+      retry: (_, _) => null,
+    );
 
 /// Passive observations of the active connection. Exported values contain
 /// enum names, booleans and numbers, never host identifiers or raw errors.

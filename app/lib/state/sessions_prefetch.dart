@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:dsh_client/dsh_client.dart' show DshClient, SessionSummary;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../remote/link_status.dart' show Backoff;
 import 'account_state.dart';
 import 'computers_state.dart';
 import 'connection_state.dart';
@@ -32,8 +33,14 @@ final sessionsPrefetchProvider = Provider<void>((ref) {
     ref.listen(sessionsProvider, (_, _) {});
   }
   if (recent != null && !recent.isLocal && recent != active) {
-    final connection = ref.watch(remoteConnectionProvider(recent)).value;
-    if (connection != null && connection.hasDsh) prefetcher.prefetch(recent, connection.client);
+    final state = ref.watch(remoteConnectionProvider(recent));
+    final connection = state.value;
+    // Only a ready connection may prefetch. A retry in progress keeps the
+    // previous value in Riverpod, but that client is not necessarily usable;
+    // the next ready state calls prefetch again.
+    if (!state.isLoading && !state.hasError && connection != null && connection.hasDsh) {
+      prefetcher.prefetch(recent, connection.client);
+    }
   }
 });
 
@@ -54,25 +61,48 @@ class SessionsPrefetcher {
 
   final Ref _ref;
 
-  /// The connection tried last for a host. A new client (reconnect or replaced
-  /// connection) prefetches again; the same client is not retried in a loop.
-  final _lastClient = <HostRef, DshClient>{};
+  /// Background attempts per host. An entry lives for one client until it
+  /// succeeds or is superseded; timers live on the entry so every drop path
+  /// (account switch, host removal, dispose) cancels them with it.
+  final _attempts = <HostRef, _PrefetchAttempt>{};
   bool _disposed = false;
 
   void prefetch(HostRef host, DshClient client) {
     if (_disposed || host.isLocal) return;
-    if (identical(_lastClient[host], client)) return;
-    _lastClient[host] = client;
-    final store = _ref.read(sessionsHostStoreProvider);
-    final token = store.beginPrefetch(host);
-    unawaited(_run(host, client, token));
+    final current = _attempts[host];
+    if (current != null && identical(current.client, client)) {
+      // One request at a time, and only one backoff timer per client. A ready
+      // connection event after a retry was dropped for not being ready starts
+      // the next attempt immediately.
+      if (current.inFlight || current.succeeded || current.retryTimer != null) return;
+      _start(host, current);
+      return;
+    }
+    // A new client (reconnect or replaced connection) replaces the state; the
+    // old in-flight request can no longer touch this entry or the store.
+    current?.dispose();
+    final attempt = _PrefetchAttempt(client);
+    _attempts[host] = attempt;
+    _start(host, attempt);
   }
 
-  Future<void> _run(HostRef host, DshClient client, SessionsAttempt token) async {
+  void _start(HostRef host, _PrefetchAttempt attempt) {
+    if (_disposed || !identical(_attempts[host], attempt)) return;
+    attempt.retryTimer?.cancel();
+    attempt.retryTimer = null;
+    attempt.inFlight = true;
+    final store = _ref.read(sessionsHostStoreProvider);
+    final token = store.beginPrefetch(host);
+    unawaited(_run(host, attempt, token));
+  }
+
+  Future<void> _run(HostRef host, _PrefetchAttempt attempt, SessionsAttempt token) async {
     final store = _ref.read(sessionsHostStoreProvider);
     try {
-      final rows = await client.listSessions();
-      if (_disposed) return;
+      final rows = await attempt.client.listSessions();
+      if (_disposed || !identical(_attempts[host], attempt)) return;
+      attempt.inFlight = false;
+      attempt.succeeded = true;
       // A full `session/list`; the archive projection arrives with the
       // workspace stream once this host becomes active.
       store.finishPrefetch(
@@ -83,9 +113,57 @@ class SessionsPrefetcher {
         ),
       );
     } catch (error) {
-      if (_disposed) return;
+      if (_disposed || !identical(_attempts[host], attempt)) return;
+      attempt.inFlight = false;
       // Keeps any earlier snapshot; the failure is exposed through status.
       store.finishPrefetch(token, error: error);
+      _scheduleRetry(host, attempt);
+    }
+  }
+
+  void _scheduleRetry(HostRef host, _PrefetchAttempt attempt) {
+    if (_disposed || !identical(_attempts[host], attempt)) return;
+    if (attempt.retryTimer != null) return;
+    final backoff = attempt.backoff ??= Backoff(
+      initial: const Duration(seconds: 2),
+      max: const Duration(seconds: 30),
+      maxAttempts: null,
+    );
+    attempt.retryTimer = Timer(backoff.next(), () {
+      attempt.retryTimer = null;
+      if (_disposed || !identical(_attempts[host], attempt)) return;
+      if (attempt.inFlight || attempt.succeeded) return;
+      // Only keep trying for a host that is still the background-prefetch
+      // target. Selecting it makes the active list responsible for refreshing;
+      // if it becomes recent again, prefetch starts another attempt.
+      if (!_stillRelevant(host)) return;
+      final state = _ref.read(remoteConnectionProvider(host));
+      final connection = state.value;
+      if (state.isLoading || state.hasError || connection == null || !connection.hasDsh) {
+        // Not ready: do not spin. The provider watches this connection, so the
+        // next ready state calls prefetch again with the live client.
+        return;
+      }
+      // A different client is handled by its own ready-state call, never by
+      // sending this attempt's request through a connection that replaced it.
+      if (!identical(connection.client, attempt.client)) return;
+      _start(host, attempt);
+    });
+  }
+
+  bool _stillRelevant(HostRef host) {
+    if (_ref.read(recentRemoteHostProvider) != host) return false;
+    if (_ref.read(activeHostProvider) == host) return false;
+    switch (host.kind) {
+      case HostKind.local:
+        return false;
+      case HostKind.ssh:
+        return _ref.read(hostsProvider).sshById(host.id) != null;
+      case HostKind.computer:
+        return _ref.read(computersProvider).byId(host.id) != null;
+      case HostKind.relay:
+        final account = _ref.read(relayAccountProvider).value;
+        return account != null && account.hostById(host.id) != null;
     }
   }
 
@@ -100,8 +178,8 @@ class SessionsPrefetcher {
     if (switched) {
       // Sign-out, sign-in or a different account/server: no relay host's rows
       // may survive it.
+      _dropWhere((host) => host.kind == HostKind.relay);
       _ref.read(sessionsHostStoreProvider).clearWhere((host) => host.kind == HostKind.relay);
-      _lastClient.removeWhere((host, _) => host.kind == HostKind.relay);
       _invalidateSessionsProjection();
       // An active relay inventory belonged to the previous principal (or to
       // the signed-out session): rebuild it instead of showing it until the
@@ -153,17 +231,24 @@ class SessionsPrefetcher {
   }
 
   void _clearLocal() {
+    _dropWhere((host) => host.kind == HostKind.local);
     _ref.read(sessionsHostStoreProvider).clearWhere((host) => host.kind == HostKind.local);
-    _lastClient.remove(HostRef.local);
     _invalidateSessionsProjection();
     // The local list is account-scoped; drop what is on screen too.
     _ref.invalidate(sessionsProvider);
   }
 
   void _forget(HostRef host) {
+    _attempts.remove(host)?.dispose();
     _ref.read(sessionsHostStoreProvider).clearHost(host);
-    _lastClient.remove(host);
     _invalidateSessionsProjection();
+  }
+
+  void _dropWhere(bool Function(HostRef host) test) {
+    final dropped = [for (final host in _attempts.keys) if (test(host)) host];
+    for (final host in dropped) {
+      _attempts.remove(host)?.dispose();
+    }
   }
 
   void _invalidateSessionsProjection() {
@@ -172,6 +257,24 @@ class SessionsPrefetcher {
 
   void dispose() {
     _disposed = true;
-    _lastClient.clear();
+    for (final attempt in _attempts.values) {
+      attempt.dispose();
+    }
+    _attempts.clear();
+  }
+}
+
+class _PrefetchAttempt {
+  _PrefetchAttempt(this.client);
+
+  final DshClient client;
+  bool inFlight = false;
+  bool succeeded = false;
+  Timer? retryTimer;
+  Backoff? backoff;
+
+  void dispose() {
+    retryTimer?.cancel();
+    retryTimer = null;
   }
 }
