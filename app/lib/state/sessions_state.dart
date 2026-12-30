@@ -311,7 +311,8 @@ class SessionsController extends AsyncNotifier<List<SessionSummary>> {
     // so the drawer can show them read-only while a list confirms them.
     final cache = r.read(readListCacheProvider);
     if (_hasSnapshot && (_servingCached || _origin == null)) {
-      _origin = cache.preview(_all, identity, conn.client);
+      cache.preview(_all, identity, conn.client);
+      _origin = cache.origin(_all);
       _servingCached = true;
     }
     store.noteServing(host, offline: false, fromCache: _servingCached);

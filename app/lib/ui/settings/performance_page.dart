@@ -17,6 +17,26 @@ import '../theme/typography.dart';
 import 'index/spot_anchor.dart';
 import 'settings_widgets.dart';
 
+// Kept local to the switch so the generated localization bundle does not need
+// to be regenerated for these three settings-only strings.
+String _keepAwakeText(String key) {
+  final zh = switch (key) {
+    'title' => '自动保持亮屏',
+    'forced' => '已由环境变量 DSH_GO_KEEP_AWAKE=0 强制禁用，无法在此开启。',
+    'failed' => '保存失败，请重试。',
+    'unavailable' => '当前版本不支持此开关。',
+    _ => '引擎运行时自动让屏幕常亮，减少任务中断；关闭后不改变系统设置。',
+  };
+  if (!AppLocale.isEnglish) return zh;
+  return switch (key) {
+    'title' => 'Keep screen on automatically',
+    'forced' => 'Disabled by DSH_GO_KEEP_AWAKE=0; it cannot be turned on here.',
+    'failed' => 'Could not save the setting. Please try again.',
+    'unavailable' => 'This switch is not available in this version.',
+    _ => 'Keeps the screen on while the engine runs; turning it off does not change system settings.',
+  };
+}
+
 String performanceModeLabel(L10n l10n, PerformanceMode mode) => switch (mode) {
   PerformanceMode.auto => l10n.performanceAuto,
   PerformanceMode.full => l10n.performanceFull,
@@ -107,7 +127,7 @@ class _PerformancePageState extends ConsumerState<PerformancePage> {
       if (!mounted) return;
       if (refreshed != null) setState(() => _keepAwake = refreshed);
     }
-    final message = forced ? context.l10n.performanceKeepAwakeForced : context.l10n.performanceKeepAwakeFailed;
+    final message = _keepAwakeText(forced ? 'forced' : 'failed');
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(message)));
   }
 
@@ -192,14 +212,14 @@ class _PerformancePageState extends ConsumerState<PerformancePage> {
               ),
               SettingsSwitchTile(
                 key: const ValueKey('performance-keep-awake'),
-                title: l10n.performanceKeepAwake,
+                title: _keepAwakeText('title'),
                 subtitle: _keepAwakeLoading
-                    ? l10n.performanceKeepAwakeHint
+                    ? _keepAwakeText('hint')
                     : keepAwake == null
-                    ? l10n.performanceKeepAwakeUnavailable
+                    ? _keepAwakeText('unavailable')
                     : keepAwake.forcedOff
-                    ? l10n.performanceKeepAwakeForced
-                    : l10n.performanceKeepAwakeHint,
+                    ? _keepAwakeText('forced')
+                    : _keepAwakeText('hint'),
                 value: keepAwake?.enabled ?? false,
                 onChanged: keepAwake == null || !keepAwake.available || _keepAwakeSaving
                     ? null

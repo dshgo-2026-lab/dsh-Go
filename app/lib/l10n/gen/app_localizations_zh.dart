@@ -18142,21 +18142,6 @@ class L10nZh extends L10n {
   String get searchKwRefreshRate => '刷新率 高刷 120Hz 90Hz 流畅';
 
   @override
-  String get performanceKeepAwake => '自动保持亮屏';
-
-  @override
-  String get performanceKeepAwakeHint => '引擎运行时自动让屏幕常亮，减少任务中断；关闭后不改变系统设置。';
-
-  @override
-  String get performanceKeepAwakeForced => '已由环境变量 DSH_GO_KEEP_AWAKE=0 强制禁用，无法在此开启。';
-
-  @override
-  String get performanceKeepAwakeFailed => '保存失败，请重试。';
-
-  @override
-  String get performanceKeepAwakeUnavailable => '当前版本不支持此开关。';
-
-  @override
   String get petActionSending => '正在发送…';
 
   @override

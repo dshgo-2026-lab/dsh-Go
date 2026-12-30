@@ -118,17 +118,21 @@ class SessionsPrefetcher {
   }
 
   void onSshHosts(HostsState? previous, HostsState? next) {
-    if (previous == null || !previous.loaded || !next.loaded) return;
-    final known = {for (final host in next.ssh) host.id};
-    for (final host in previous.ssh) {
+    final before = previous;
+    final after = next;
+    if (before == null || after == null || !before.loaded || !after.loaded) return;
+    final known = {for (final host in after.ssh) host.id};
+    for (final host in before.ssh) {
       if (!known.contains(host.id)) _forget(HostRef.ssh(host.id));
     }
   }
 
   void onComputers(ComputersState? previous, ComputersState? next) {
-    if (previous == null || !previous.loaded || !next.loaded) return;
-    final known = {for (final computer in next.computers) computer.id};
-    for (final computer in previous.computers) {
+    final before = previous;
+    final after = next;
+    if (before == null || after == null || !before.loaded || !after.loaded) return;
+    final known = {for (final computer in after.computers) computer.id};
+    for (final computer in before.computers) {
       if (!known.contains(computer.id)) _forget(HostRef.computer(computer.id));
     }
   }
